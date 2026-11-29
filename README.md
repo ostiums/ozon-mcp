@@ -247,6 +247,7 @@ different answers.
 | `OZON_PROFILE_BACKUP` | `/data/profile.backup` | Copy of a known-good profile, restored on a sign-out |
 | `OZON_STATE_PATH` | `/data/state.json` | Legacy cookie snapshot, imported once to seed a new profile |
 | `OZON_BROWSER_CHANNEL` | unset | `chrome` selects installed stable Chrome; unset keeps Playwright's Chromium |
+| `OZON_DISPLAY` | `inherited` | Display for the shared public browser. `inherited` uses `DISPLAY`. `private` starts an authenticated, local-only Xvfb screen and requires `Xvfb` on PATH |
 | `OZON_STOREFRONT` | `composer` | `public` reads schema.org plus inspected visible product widgets on the owned browser. It is not a composer fallback |
 | `OZON_PROXY_URL` | unset | Explicit proxy for the browser and HTTP client. Unset is direct; environment proxies are not used |
 | `OZON_PROXY_REMOTE_DNS` | `0` | With `OZON_PROXY_URL`, resolve names at the proxy and exclude only the proxy host |
@@ -272,7 +273,9 @@ different answers.
 
 See `env.example`.
 
-Search uses the composer JSON API. A 3xx response is reported and not followed; the public HTML search page is not scraped as a fallback. A signed-in order list does not show that search succeeded. The shared public browser uses the process `DISPLAY` by default (`OZON_DISPLAY=inherited`). Set `OZON_DISPLAY=private` to run it on its own authenticated, local-only Xvfb screen. Install `Xvfb` on the owner's PATH. Clients using that profile share the screen across desktops. The screen closes when the browser owner exits. The last startup error for each profile is stored in an owner-only `.log` file beside its matching `.sock` in `/tmp/ozon-mcp-$(id -u)/`. Profile backup, sleep/resume, and SIGTERM on a deployed process were not retested here.
+Search uses the composer JSON API. A 3xx response is reported and not followed; the public HTML search page is not scraped as a fallback. A signed-in order list does not show that search succeeded. Composer-mode Chrome uses the process `DISPLAY`. Profile backup, sleep/resume, and SIGTERM on a deployed process were not retested here.
+
+With `OZON_DISPLAY=private`, clients that share a profile also share the owner's screen. The screen closes when the owner exits. In inherited mode, an unreachable display produces a launch error. The owner saves the latest startup error for each profile in a mode-0600 `.log` file beside its `.sock` file in `/tmp/ozon-mcp-$(id -u)/`.
 
 ## Running
 
