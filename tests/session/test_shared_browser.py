@@ -10,6 +10,7 @@ import os
 import select
 import signal
 import socket
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - disposable owner process
 import sys
 import tempfile
 import threading
@@ -717,3 +718,51 @@ def test_watchdog_recognizes_browser_with_high_numbered_pidfd() -> None:
             os.close(high_fd)
     finally:
         os.close(fd)
+
+
+def test_incomplete_launch_configuration_releases_inherited_flock(tmp_path: Path) -> None:
+    base = _runtime_dir(tmp_path)
+    sender, receiver = socket.socketpair()
+    with sender, receiver, base.with_suffix(".lock").open("a+b") as inherited:
+        fcntl.flock(inherited, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true] - fixed package module
+            [sys.executable, "-m", shared_browser.__name__, str(base), str(inherited.fileno())],
+            stdin=receiver.fileno(),
+            stderr=subprocess.PIPE,
+            pass_fds=(inherited.fileno(),),
+        ) as owner:
+            try:
+                sender.sendall(b'{"proxy":{"password":"test-secret')
+                _, error = owner.communicate(timeout=7)
+                assert owner.returncode != 0
+                assert b"launch configuration" in error
+                assert b"test-secret" not in error
+            finally:
+                if owner.poll() is None:
+                    owner.kill()
+        # The suspended launcher can still hold its copy of both descriptors.
+        lease = acquire_browser(tmp_path, {"headless": True, "timeout": 10000}, 10)
+        try:
+            with sync_playwright() as playwright:
+                _context, page = lease.attach(playwright, 5)
+                assert page.evaluate("location.hash") == f"#{lease.token}"
+        finally:
+            lease.close()
+            _stop_owner(lease.owner_pid, tmp_path)
+
+
+def test_launch_configuration_size_limit_includes_all_bytes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    options = {"user_data_dir": str(tmp_path)}
+    frame = json.dumps(options).encode()
+    monkeypatch.setattr(shared_browser, "_MAX_CONFIG_BYTES", len(frame))
+    with tempfile.TemporaryFile() as stream:
+        stream.write(frame)
+        stream.seek(0)
+        assert shared_browser._read_launch_configuration(stream.fileno()) == options
+        stream.write(b" ")
+        stream.seek(0)
+        with pytest.raises(ValueError, match="configuration"):
+            shared_browser._read_launch_configuration(stream.fileno())
+    with pytest.raises(OzonError, match="size limit"):
+        acquire_browser(tmp_path, {"locale": "en"}, 3)
+    assert not _runtime_dir(tmp_path).with_suffix(".sock").exists()

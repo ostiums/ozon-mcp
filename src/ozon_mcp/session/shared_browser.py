@@ -6,6 +6,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import select
@@ -36,6 +37,8 @@ if TYPE_CHECKING:
     from playwright.sync_api import Browser, BrowserContext, Page, Playwright
 
 _IDLE_SECONDS = 30.0
+_CONFIG_SECONDS = 3.0
+_MAX_CONFIG_BYTES = 4 * 1024 * 1024
 _HANDSHAKE_SECONDS = 3.0
 _STALL_SECONDS = 5.0
 _PROTOCOL = 1
@@ -167,8 +170,9 @@ def _request_lease(connection: socket.socket, fingerprint: str, deadline: float)
 
 
 def _start_owner(base: Path, options: dict[str, Any], deadline: float) -> None:
-    fd = os.open(base.with_suffix(".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
+    path = base.with_suffix(".lock")
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "rb") as lock:
+        fd = lock.fileno()
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -178,6 +182,9 @@ def _start_owner(base: Path, options: dict[str, Any], deadline: float) -> None:
             clear_dead_profile_lock(profile)
         elif (profile / "SingletonLock").exists():
             raise OzonError("Chromium profile has an unrecognized lock; it was not removed.")
+        config = json.dumps(options).encode()
+        if len(config) > _MAX_CONFIG_BYTES:
+            raise OzonError("Shared browser launch configuration exceeds the size limit.")
         sender, receiver = socket.socketpair()
         with sender, receiver:
             process = subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true] - fixed module
@@ -188,14 +195,19 @@ def _start_owner(base: Path, options: dict[str, Any], deadline: float) -> None:
                 start_new_session=True,
                 pass_fds=(fd,),
             )
+            lock.close()
+            receiver.close()
             threading.Thread(target=process.wait, daemon=True, name="ozon-browser-reaper").start()
-            sender.settimeout(max(0, deadline - time.monotonic()))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProfileOwnerTimeoutError
+            sender.settimeout(remaining)
             try:
-                sender.sendall(json.dumps(options).encode())
-            except (BlockingIOError, TimeoutError) as exc:
+                sender.sendall(config)
+            except TimeoutError as exc:
                 raise ProfileOwnerTimeoutError from exc
-    finally:
-        os.close(fd)
+            except BrokenPipeError as exc:
+                raise OzonError("Local profile owner stopped before receiving its launch configuration.") from exc
 
 
 def _endpoint(profile: Path) -> str:
@@ -514,17 +526,40 @@ def _serve_clients(
             client.close()
 
 
+def _read_launch_configuration(fd: int) -> dict[str, Any]:
+    deadline = time.monotonic() + _CONFIG_SECONDS
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    data = bytearray()
+    while len(data) <= _MAX_CONFIG_BYTES:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not poll.poll(math.ceil(remaining * 1000)):
+            break
+        chunk = os.read(fd, min(65536, _MAX_CONFIG_BYTES + 1 - len(data)))
+        if not chunk:
+            options = json.loads(data)
+            if isinstance(options, dict) and isinstance(options.get("user_data_dir"), str):
+                return options
+            break
+        data.extend(chunk)
+    raise ValueError("Incomplete or invalid launch configuration.")
+
+
 def main() -> None:
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda _signum, _frame: stop.set())
     base = Path(sys.argv[1])
     lock_fd = int(sys.argv[2])
-    options = json.load(sys.stdin)
-    try:
+    with ExitStack() as cleanup:
+        cleanup.callback(os.close, lock_fd)
+        # An interrupted launcher can still hold a duplicate of this flock.
+        cleanup.callback(fcntl.flock, lock_fd, fcntl.LOCK_UN)
+        cleanup.callback(base.with_suffix(".sock").unlink, missing_ok=True)
+        try:
+            options = _read_launch_configuration(sys.stdin.fileno())
+        except (OSError, RecursionError, ValueError):
+            raise SystemExit("Local browser owner did not receive a valid launch configuration.") from None
         _serve(base, options, stop)
-    finally:
-        base.with_suffix(".sock").unlink(missing_ok=True)
-        os.close(lock_fd)
 
 
 if __name__ == "__main__":
