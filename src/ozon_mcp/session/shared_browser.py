@@ -227,8 +227,10 @@ def _startup_detail(error: Exception, options: dict[str, Any]) -> str:
     )
     detail = "\n".join(causes) or next(iter(lines), "Browser startup failed.")
     detail = re.sub(r"\b[\w+.-]+://\S+", "[url]", detail)
-    detail = re.sub(r"(?i)\b(authorization|cookie|password|token|secret)\s*[:=].*", "[redacted]", detail)
-    detail = re.sub(r"(?:^|[ \t])(?:--[\w-]+|[A-Za-z_]\w*=).*", " [redacted]", detail, flags=re.MULTILINE)
+    detail = re.sub(
+        r"(?i)\b(authorization|cookie|(?:x-)?api[-_]key|password|token|secret)\s*[:=].*", "[redacted]", detail
+    )
+    detail = re.sub(r"(?:--[\w-]+|\b[A-Za-z_]\w*=).*", " [redacted]", detail, flags=re.MULTILINE)
     for secret in sorted(filter(None, (options.get("proxy") or {}).values()), key=len, reverse=True):
         for value in (secret, quote(secret, safe="")):
             detail = detail.replace(value, "[proxy]")
@@ -255,14 +257,27 @@ def _report_startup_failure(listener: socket.socket, base: Path, error: Exceptio
             log.write(message)
     except OSError:
         message = _startup_message("Could not write owner log. " + detail)
+    deadline = time.monotonic() + 0.5
     listener.settimeout(0.5)
-    with suppress(OSError):
-        connection, _address = listener.accept()
-        with connection:
-            connection.settimeout(0.5)
-            with connection.makefile("rb") as request:
-                if request.readline(128).endswith(b"\n"):
-                    connection.sendall(message)
+    with ExitStack() as stack:
+        pending = []
+        with suppress(TimeoutError, BlockingIOError):
+            while time.monotonic() < deadline:
+                connection, _address = listener.accept()
+                pending.append(stack.enter_context(connection))
+                listener.settimeout(0)
+        for connection in pending:
+            with suppress(OSError):
+                request = bytearray()
+                while len(request) < 128:
+                    connection.settimeout(max(0, deadline - time.monotonic()))
+                    chunk = connection.recv(128 - len(request))
+                    if not chunk:
+                        break
+                    request.extend(chunk)
+                    if b"\n" in request:
+                        connection.sendall(message)
+                        break
 
 
 def _serve_clients(

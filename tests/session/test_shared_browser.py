@@ -20,7 +20,7 @@ from playwright.sync_api import sync_playwright
 from ozon_mcp.errors import OzonError
 from ozon_mcp.session import transport
 from ozon_mcp.session.private_display import private_display
-from ozon_mcp.session.shared_browser import _runtime_dir, acquire_browser
+from ozon_mcp.session.shared_browser import _report_startup_failure, _runtime_dir, acquire_browser
 from ozon_mcp.settings import OzonSettings
 
 if TYPE_CHECKING:
@@ -196,9 +196,8 @@ def test_launch_stderr_is_bounded_and_scrubbed_on_both_channels(tmp_path: Path) 
     executable = tmp_path / "browser"
     noise = "界" * 3000 + "\n" + '"\\' * 3000
     executable.write_text(
-        "#!/bin/sh\nprintf '%s\\n' '"
-        + noise
-        + "' 'GPU startup failed for fake-user fake-password ENV_KEY=env-only' >&2\nexit 1\n"
+        "#!/bin/sh\nprintf '%s\\n' '" + noise + "' 'GPU startup failed for fake-user fake-password ENV_KEY=env-only' "
+        "'failed with [--argument argv-only]' 'failed X-API-Key: header-only' >&2\nexit 1\n"
     )
     executable.chmod(0o700)
     options = {
@@ -212,7 +211,24 @@ def test_launch_stderr_is_bounded_and_scrubbed_on_both_channels(tmp_path: Path) 
     assert frame.endswith(b"\n")
     assert len(frame) <= 4096
     assert json.loads(frame)["error"] == str(failure.value).removeprefix("[ozon_error] ")
-    assert all(secret not in frame for secret in (b"fake-user", b"fake-password", b"argv-only", b"env-only"))
+    assert all(
+        secret not in frame for secret in (b"fake-user", b"fake-password", b"argv-only", b"env-only", b"header-only")
+    )
+
+
+def test_disconnected_peer_does_not_hide_failure_from_queued_clients(tmp_path: Path) -> None:
+    base = tmp_path / "owner"
+    address = str(base.with_suffix(".sock"))
+    with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as waiting:
+        listener.bind(address)
+        listener.listen()
+        with socket.socket(socket.AF_UNIX) as abandoned:
+            abandoned.connect(address)
+        waiting.connect(address)
+        waiting.sendall(b"fingerprint\n")
+        _report_startup_failure(listener, base, RuntimeError("missing executable"), {})
+        waiting.settimeout(1)
+        assert "missing executable" in json.loads(waiting.recv(4096))["error"]
 
 
 def test_profile_alias_uses_the_same_owner_address(tmp_path: Path) -> None:
