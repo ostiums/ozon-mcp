@@ -338,7 +338,12 @@ def test_private_x_server_requires_cookie_and_releases_socket(tmp_path: Path) ->
     assert not x_socket.exists()
 
 
-def test_public_session_reconnects_after_private_browser_crash(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("socket_only", [False, True], ids=["native", "socket-only"])
+def test_public_session_reconnects_after_private_browser_crash(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, socket_only: bool
+) -> None:
+    if socket_only:
+        monkeypatch.delattr(os, "pidfd_open", raising=False)
     (tmp_path / "Default").mkdir()
     monkeypatch.setenv("DISPLAY", ":65534")
     monkeypatch.setattr(transport, "get_settings", lambda: OzonSettings(storefront="public", display="private"))
@@ -349,16 +354,19 @@ def test_public_session_reconnects_after_private_browser_crash(monkeypatch: pyte
         old_lease = session._browser_lease
         assert old_lease is not None
         browser_pid = int((tmp_path / "SingletonLock").readlink().name.rsplit("-", 1)[1])
-        browser_fd = os.pidfd_open(browser_pid)
-        try:
-            os.kill(old_lease.owner_pid, signal.SIGSTOP)
+        if old_lease._browser_fd is None:
             os.kill(browser_pid, signal.SIGKILL)
-            assert select.select([browser_fd], [], [], 10)[0]
-            assert not select.select([old_lease.connection], [], [], 0)[0]
+            assert select.select([old_lease.connection], [], [], 10)[0]
             assert not old_lease.is_alive()
-        finally:
-            os.kill(old_lease.owner_pid, signal.SIGCONT)
-            os.close(browser_fd)
+        else:
+            os.kill(old_lease.owner_pid, signal.SIGSTOP)
+            try:
+                os.kill(browser_pid, signal.SIGKILL)
+                assert select.select([old_lease._browser_fd], [], [], 10)[0]
+                assert not select.select([old_lease.connection], [], [], 0)[0]
+                assert not old_lease.is_alive()
+            finally:
+                os.kill(old_lease.owner_pid, signal.SIGCONT)
         session._launch_browser()
         assert session._browser_lease is not None
         assert session._browser_lease.owner_pid != old_lease.owner_pid
