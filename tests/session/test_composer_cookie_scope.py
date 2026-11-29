@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
@@ -29,6 +30,7 @@ def test_composer_copies_only_applicable_cookies_with_their_original_scope(
         browser = playwright.chromium.launch()
         context = browser.new_context(offline=True)
         session._context = context
+        lifetime = int(time.time()) + 3600
         context.add_cookies([
             {"name": "__Secure-user-id", "value": "123456", "url": HOME_URL},
             {"name": "__Secure-user-id", "value": "foreign-id", "url": "https://unrelated.invalid/"},
@@ -37,31 +39,59 @@ def test_composer_copies_only_applicable_cookies_with_their_original_scope(
             {"name": "storefront-only", "value": "restricted", "domain": ".ozon.ru", "path": "/my/"},
             {"name": "api", "value": "shared", "domain": ".ozon.ru", "path": "/api/"},
             {
+                "name": "action-leaf",
+                "value": "leaf",
+                "domain": "www.ozon.ru",
+                "path": "/api/composer-api.bx/_action/v2/fixture",
+            },
+            {
+                "name": "__Secure-access-token",
+                "value": "partitioned",
+                "domain": ".ozon.ru",
+                "path": "/",
+                "partitionKey": "https://unrelated.invalid",
+                "sameSite": "None",
+                "secure": True,
+            },
+            {
                 "name": "__Secure-refresh-token",
                 "value": "narrow",
                 "domain": "www.ozon.ru",
                 "path": "/api/composer-api.bx/",
                 "secure": True,
+                "httpOnly": True,
+                "sameSite": "Strict",
+                "expires": lifetime,
             },
         ])
         session._bootstrap()
         jar = {c.name: c for c in session._http.cookies.jar}
-        assert set(jar) == {"__Secure-user-id", "__Secure-refresh-token", "api"}
+        assert set(jar) == {"__Secure-user-id", "__Secure-refresh-token", "api", "action-leaf"}
         assert jar["__Secure-user-id"].value == "123456"
         assert jar["api"].domain == ".ozon.ru"
         assert jar["api"].domain_specified
         assert jar["api"].path == "/api/"
+        assert jar["action-leaf"].path == "/api/composer-api.bx/_action/v2/fixture"
         token = jar["__Secure-refresh-token"]
         assert token.domain == "www.ozon.ru"
         assert not token.domain_specified
         assert token.path == "/api/composer-api.bx/"
         assert token.secure
-        assert set(session._synced.values()) == {"123456", "narrow"}
+        assert {c["value"] for c in session._synced.values()} == {"123456", "narrow"}
+        # libcurl's response cookie format lacks SameSite and can lack
+        # the browser's original security/expiry attributes.
         token.value = "rotated"
+        token.expires = None
+        token.secure = False
+        token._rest.clear()
         session.save_state()
         assert "__Secure-refresh-token" not in {c["name"] for c in context.cookies(HOME_URL)}
-        scoped = {c["name"]: c["value"] for c in context.cookies(COMPOSER_URL)}
-        assert scoped["__Secure-refresh-token"] == "rotated"
+        rotated = next(c for c in context.cookies(COMPOSER_URL) if c["name"] == "__Secure-refresh-token")
+        assert rotated["value"] == "rotated"
+        assert rotated["expires"] == lifetime
+        assert rotated["secure"]
+        assert rotated["httpOnly"]
+        assert rotated["sameSite"] == "Strict"
         session._http.close()
         browser.close()
 
@@ -76,6 +106,14 @@ def test_legacy_profile_seed_judges_only_the_storefront_guest_cookie(
     cookies = [
         {"name": "__Secure-user-id", "domain": ".ozon.ru", "path": "/", "value": storefront},
         {"name": "__Secure-user-id", "domain": "unrelated.invalid", "path": "/", "value": unrelated},
+        {
+            "name": "__Secure-user-id",
+            "domain": ".ozon.ru",
+            "path": "/",
+            "value": unrelated,
+            "partitionKey": "https://unrelated.invalid",
+            "secure": True,
+        },
     ]
     session._seed_state.write_text(json.dumps({"cookies": cookies}))
     session._seed_from_state()

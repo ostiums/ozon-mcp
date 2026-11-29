@@ -160,6 +160,18 @@ def test_sign_in_cookie_is_scoped_to_the_storefront(monkeypatch: pytest.MonkeyPa
         session._context = context
         session._page = context.new_page()
         context.add_cookies([{"url": "https://unrelated.invalid/", "name": "__Secure-user-id", "value": "999999"}])
+        context.add_cookies([
+            {
+                "name": "__Secure-user-id",
+                "value": "partitioned-value",
+                "domain": ".ozon.ru",
+                "path": "/",
+                "secure": True,
+                "sameSite": "None",
+                "partitionKey": "https://unrelated.invalid",
+            }
+        ])
+        assert any(c.get("partitionKey") == "https://unrelated.invalid" for c in context.cookies(HOME_URL))
         for value, expected in [(None, None), ("0", None), ("123456", "123456")]:
             if value is not None:
                 context.add_cookies([{"url": HOME_URL, "name": "__Secure-user-id", "value": value}])

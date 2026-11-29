@@ -92,9 +92,26 @@ _OTP_FRAME: Final = "otp-lite"
 _AUTH_FRAME_PATHS: Final = frozenset({"/ozonid-lite", "/otp-lite"})
 
 
-def _storefront_root(domain: str, path: str) -> bool:
-    """Legacy state and rotated HTTP cookies use Chromium's leading dot for domain cookies."""
-    return domain.lower() in {"www.ozon.ru", ".www.ozon.ru", ".ozon.ru"} and path == "/"
+_STOREFRONT_COOKIE_DOMAINS: Final = {"www.ozon.ru", ".www.ozon.ru", ".ozon.ru"}
+_ACTION_COOKIE_PATH: Final = urlsplit(ACTION_URL).path
+_API_COOKIE_PATHS: Final = tuple(urlsplit(url).path for url in (COMPOSER_URL, ENTRYPOINT_URL, WIDGET_URL, ACTION_URL))
+
+
+def _top_level_partition(cookie: dict[str, Any]) -> bool:
+    """A top-level navigation has an Ozon site key and no cross-site ancestor."""
+    return not cookie.get("partitionKey") or (
+        cookie.get("_crHasCrossSiteAncestor") is False and str(cookie["partitionKey"]) == "https://ozon.ru"
+    )
+
+
+def _api_cookie(cookie: dict[str, Any]) -> bool:
+    if cookie["domain"].lower() not in _STOREFRONT_COOKIE_DOMAINS or cookie.get("partitionKey"):
+        return False
+    path = str(cookie["path"])
+    # The concrete action endpoint is only known after bootstrap. Retain its
+    # subtree with the original path so libcurl can select the applicable leaves.
+    prefix = path if path.endswith("/") else path + "/"
+    return path.startswith(_ACTION_COOKIE_PATH) or any(p == path or p.startswith(prefix) for p in _API_COOKIE_PATHS)
 
 
 def _http_cookie(cookie: dict[str, Any]) -> Cookie:
@@ -401,7 +418,7 @@ class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser ope
         self._page: Any = None
         self._http: Any = None
         self._headers: dict[str, str] = {}
-        self._synced: dict[tuple[str, str, str], str] = {}
+        self._synced: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._logging_in = False
         self._last_used = 0.0
 
@@ -529,7 +546,9 @@ class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser ope
         if any(
             c["name"] == "__Secure-user-id"
             and c.get("value") == _GUEST_USER_ID
-            and _storefront_root(c["domain"], c.get("path", "/"))
+            and c["domain"].lower() in _STOREFRONT_COOKIE_DOMAINS
+            and c.get("path", "/") == "/"
+            and _top_level_partition(c)
             for c in cookies
         ):
             logger.warning("seed session at %s is anonymous; interactive login required", self._seed_state)
@@ -598,15 +617,13 @@ class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser ope
             " {headers: {accept: 'application/json'}, credentials: 'include'}); }"
         )
         self._page.wait_for_timeout(500)
-        cookies = self._context.cookies([COMPOSER_URL, ENTRYPOINT_URL, WIDGET_URL, ACTION_URL])
+        cookies = [c for c in self._context.cookies() if _api_cookie(c)]
         jar = CookieJar()
         for cookie in cookies:
             jar.set_cookie(_http_cookie(cookie))
         self._http = curl_requests.Session(cookies=jar, **self._http_client_kwargs())
         self._headers = {k: v for k, v in captured.items() if k.lower() in HARVEST_HEADERS}
-        self._synced = {
-            (c["name"], c["domain"], c["path"]): c["value"] for c in cookies if c["name"] in _SESSION_COOKIES
-        }
+        self._synced = {(c["name"], c["domain"], c["path"]): c for c in cookies if c["name"] in _SESSION_COOKIES}
         self._last_used = time.time()
 
     def _http_client_kwargs(self) -> dict[str, Any]:
@@ -644,7 +661,7 @@ class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser ope
             cookies = self._context.cookies(HOME_URL)
         except PlaywrightError:
             raise OzonError("The browser could not read the sign-in cookie. Sign-in is unknown.") from None
-        cookie = next((c for c in cookies if c["name"] == "__Secure-user-id"), None)
+        cookie = next((c for c in cookies if c["name"] == "__Secure-user-id" and _top_level_partition(c)), None)
         value = (cookie or {}).get("value")
         return str(value) if value and value != _GUEST_USER_ID else None
 
@@ -672,21 +689,34 @@ class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser ope
             # one. Persisting that would overwrite a working login with an
             # anonymous token and silently lock the account out.
             if any(
-                c.name == "__Secure-user-id" and c.value == _GUEST_USER_ID and _storefront_root(c.domain, c.path)
+                c.name == "__Secure-user-id"
+                and c.value == _GUEST_USER_ID
+                and c.domain.lower() in _STOREFRONT_COOKIE_DOMAINS
+                and c.path == "/"
                 for c in jar.values()
             ):
                 logger.warning("session went anonymous upstream; refusing to persist it")
                 return
-            rotated = [
-                {"name": c.name, "value": c.value, "domain": c.domain, "path": c.path, "secure": c.secure}
-                for key, c in jar.items()
-                if self._synced.get(key) != c.value
-            ]
+            rotated = []
+            for key, c in jar.items():
+                previous = self._synced.get(key, {})
+                if previous.get("value") == c.value:
+                    continue
+                cookie = {**previous, "name": c.name, "value": c.value, "domain": c.domain, "path": c.path}
+                cookie["secure"] = previous.get("secure", False) or c.secure
+                cookie["httpOnly"] = (
+                    previous.get("httpOnly", False)
+                    or c.has_nonstandard_attr("HttpOnly")
+                    or c.get_nonstandard_attr("http_only") == "True"
+                )
+                if c.expires is not None:
+                    cookie["expires"] = c.expires
+                rotated.append(cookie)
             if not rotated:
                 return
             try:
                 self._context.add_cookies(rotated)
-                self._synced.update({(c["name"], c["domain"], c["path"]): c["value"] for c in rotated})
+                self._synced.update({(c["name"], c["domain"], c["path"]): c for c in rotated})
                 logger.info("synced %d rotated cookie(s) into the profile", len(rotated))
             except Exception:
                 logger.debug("cookie sync error", exc_info=True)
