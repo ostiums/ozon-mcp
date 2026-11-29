@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import multiprocessing
 import os
 import select
@@ -158,8 +159,11 @@ def test_dead_profile_owner_is_cleaned_before_start(tmp_path: Path) -> None:
 
 def test_failed_launch_reports_cause_and_allows_retry(tmp_path: Path) -> None:
     options = {"user_data_dir": str(tmp_path), "headless": True, "args": ["--no-sandbox"], "timeout": 10000}
-    with pytest.raises(OzonError, match=r"launch failed.*executable doesn't exist"):
+    log = _runtime_dir(tmp_path).with_suffix(".log")
+    log.symlink_to(tmp_path)
+    with pytest.raises(OzonError, match=r"Could not write owner log.*executable doesn't exist"):
         acquire_browser(tmp_path, {**options, "executable_path": str(tmp_path / "missing-browser")}, 10)
+    log.unlink()
     lease = acquire_browser(tmp_path, options, 15)
     try:
         with sync_playwright() as playwright:
@@ -168,6 +172,47 @@ def test_failed_launch_reports_cause_and_allows_retry(tmp_path: Path) -> None:
     finally:
         lease.close()
         _stop_owner(lease.owner_pid, tmp_path)
+
+
+def test_invalid_display_reports_chromium_cause_and_allows_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DISPLAY", ":65432")
+    options = {"headless": False, "args": ["--no-sandbox"], "timeout": 10000}
+    with pytest.raises(OzonError, match=r"Missing X server or \$DISPLAY") as failure:
+        acquire_browser(tmp_path, options, 10)
+    log = _runtime_dir(tmp_path).with_suffix(".log")
+    assert log.stat().st_mode & 0o777 == 0o600
+    assert json.loads(log.read_bytes())["error"] == str(failure.value).removeprefix("[ozon_error] ")
+    lock = tmp_path / "SingletonLock"
+    if not lock.is_symlink():
+        lock.symlink_to(f"{socket.gethostname()}-2147483647")
+    lease = acquire_browser(tmp_path, {**options, "headless": True}, 15)
+    lease.close()
+    _stop_owner(lease.owner_pid, tmp_path)
+
+
+def test_launch_stderr_is_bounded_and_scrubbed_on_both_channels(tmp_path: Path) -> None:
+    executable = tmp_path / "browser"
+    noise = "界" * 3000 + "\n" + '"\\' * 3000
+    executable.write_text(
+        "#!/bin/sh\nprintf '%s\\n' '"
+        + noise
+        + "' 'GPU startup failed for fake-user fake-password ENV_KEY=env-only' >&2\nexit 1\n"
+    )
+    executable.chmod(0o700)
+    options = {
+        "executable_path": str(executable),
+        "args": ["--unrelated-secret=argv-only"],
+        "proxy": {"server": "http://localhost:12345", "username": "fake-user", "password": "fake-password"},
+    }
+    with pytest.raises(OzonError, match="GPU startup failed") as failure:
+        acquire_browser(tmp_path, options, 10)
+    frame = _runtime_dir(tmp_path).with_suffix(".log").read_bytes()
+    assert frame.endswith(b"\n")
+    assert len(frame) <= 4096
+    assert json.loads(frame)["error"] == str(failure.value).removeprefix("[ozon_error] ")
+    assert all(secret not in frame for secret in (b"fake-user", b"fake-password", b"argv-only", b"env-only"))
 
 
 def test_profile_alias_uses_the_same_owner_address(tmp_path: Path) -> None:

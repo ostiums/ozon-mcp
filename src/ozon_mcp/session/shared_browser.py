@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import select
 import selectors
 import signal
@@ -20,6 +21,7 @@ from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from playwright.sync_api import Error, sync_playwright
 
@@ -207,7 +209,7 @@ def _serve(base: Path, options: dict[str, Any], stop: threading.Event) -> None:
                 playwright = stack.enter_context(sync_playwright())
                 context = playwright.chromium.launch_persistent_context(**options)
             except (Error, OzonError) as error:
-                _report_startup_failure(listener, error, options)
+                _report_startup_failure(listener, base, error, options)
                 return
             try:
                 endpoint = _endpoint(Path(options["user_data_dir"]))
@@ -217,17 +219,50 @@ def _serve(base: Path, options: dict[str, Any], stop: threading.Event) -> None:
     address.unlink(missing_ok=True)
 
 
-def _report_startup_failure(listener: socket.socket, error: Exception, options: dict[str, Any]) -> None:
-    detail = str(error).splitlines()[0]
-    for secret in options.get("proxy", {}).values():
-        if secret:
-            detail = detail.replace(secret, "[proxy]")
-    message = (json.dumps({"error": f"Shared browser launch failed: {detail}"}) + "\n").encode()
+def _startup_detail(error: Exception, options: dict[str, Any]) -> str:
+    lines = str(error).splitlines()
+    causes = [match[1] for line in lines if (match := re.match(r"\s*(?:-\s*)?\[pid=\d+\]\[err\] (.+)", line))]
+    causes = sorted(
+        dict.fromkeys(causes), key=lambda line: not re.search(r"fatal|error|failed|missing", line, re.IGNORECASE)
+    )
+    detail = "\n".join(causes) or next(iter(lines), "Browser startup failed.")
+    detail = re.sub(r"\b[\w+.-]+://\S+", "[url]", detail)
+    detail = re.sub(r"(?i)\b(authorization|cookie|password|token|secret)\s*[:=].*", "[redacted]", detail)
+    detail = re.sub(r"(?:^|[ \t])(?:--[\w-]+|[A-Za-z_]\w*=).*", " [redacted]", detail, flags=re.MULTILINE)
+    for secret in sorted(filter(None, (options.get("proxy") or {}).values()), key=len, reverse=True):
+        for value in (secret, quote(secret, safe="")):
+            detail = detail.replace(value, "[proxy]")
+    return " | ".join(line[:512] for line in detail.splitlines())
+
+
+def _startup_message(detail: str) -> bytes:
+    # Account for JSON escapes and the terminating newline in the wire limit.
+    detail = detail[:4096]
+    while True:
+        frame = (json.dumps({"error": f"Shared browser launch failed: {detail}"}) + "\n").encode()
+        if len(frame) <= 4096:
+            return frame
+        detail = detail[: len(detail) * 3 // 4] + "…"
+
+
+def _report_startup_failure(listener: socket.socket, base: Path, error: Exception, options: dict[str, Any]) -> None:
+    detail = _startup_detail(error, options)
+    message = _startup_message(detail)
+    try:
+        fd = os.open(base.with_suffix(".log"), os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as log:
+            os.fchmod(fd, 0o600)
+            log.write(message)
+    except OSError:
+        message = _startup_message("Could not write owner log. " + detail)
     listener.settimeout(0.5)
     with suppress(OSError):
         connection, _address = listener.accept()
         with connection:
-            connection.sendall(message)
+            connection.settimeout(0.5)
+            with connection.makefile("rb") as request:
+                if request.readline(128).endswith(b"\n"):
+                    connection.sendall(message)
 
 
 def _serve_clients(

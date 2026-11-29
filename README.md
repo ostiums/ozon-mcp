@@ -272,7 +272,7 @@ different answers.
 
 See `env.example`.
 
-Search uses the composer JSON API. A 3xx response is reported and not followed; the public HTML search page is not scraped as a fallback. A signed-in order list does not show that search succeeded. The shared public browser uses the process `DISPLAY` by default (`OZON_DISPLAY=inherited`). Set `OZON_DISPLAY=private` to run it on its own authenticated, local-only Xvfb screen. Install `Xvfb` on the owner's PATH. Clients using that profile share the screen across desktops. The screen closes when the browser owner exits. Profile backup, sleep/resume, and SIGTERM on a deployed process were not retested here.
+Search uses the composer JSON API. A 3xx response is reported and not followed; the public HTML search page is not scraped as a fallback. A signed-in order list does not show that search succeeded. The shared public browser uses the process `DISPLAY` by default (`OZON_DISPLAY=inherited`). Set `OZON_DISPLAY=private` to run it on its own authenticated, local-only Xvfb screen. Install `Xvfb` on the owner's PATH. Clients using that profile share the screen across desktops. The screen closes when the browser owner exits. The last startup error for each profile is stored in an owner-only `.log` file beside its matching `.sock` in `/tmp/ozon-mcp-$(id -u)/`. Profile backup, sleep/resume, and SIGTERM on a deployed process were not retested here.
 
 ## Running
 
