@@ -26,15 +26,13 @@ def _child_pid(supervisor_pid: int) -> int | None:
     return child
 
 
-async def _replacement(supervisor_pid: int, previous: int) -> int:
+async def _wait_for_reap(supervisor_pid: int, child: int) -> None:
+    children = Path(f"/proc/{supervisor_pid}/task/{supervisor_pid}/children")
     async with asyncio.timeout(20):
         while True:
-            try:
-                current = _child_pid(supervisor_pid)
-            except FileNotFoundError:
-                current = None
-            if current is not None and current != previous:
-                return current
+            pids = await asyncio.to_thread(children.read_text, encoding="utf-8")
+            if str(child) not in pids.split():
+                return
             await asyncio.sleep(0.05)
 
 
@@ -55,8 +53,11 @@ async def verify(launcher: str) -> None:
                 signal.pidfd_send_signal(descriptor, signal.SIGKILL)
             finally:
                 os.close(descriptor)
-            replacement = await _replacement(supervisor_pid, child)
+            await _wait_for_reap(supervisor_pid, child)
             listed = await client.request("tools/list", {})
+            replacement = _child_pid(supervisor_pid)
+            if replacement is None or replacement == child:
+                raise RuntimeError("Request did not start a replacement MCP child")
             after = await client.call("session_status")
             for name in ("signed_in", "cart_enabled", "writes_enabled", "orders_enabled"):
                 if after[name] != before[name]:

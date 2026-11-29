@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from ozon_mcp.settings import SupervisorSettings
+
 logger = logging.getLogger("ozon_mcp.supervisor")
 Json = dict[str, Any]
 MAX_BUFFER = 8 * 1024 * 1024
@@ -29,9 +31,23 @@ class Child:
     process: subprocess.Popen[bytes]
     incoming: bytearray = field(default_factory=bytearray)
     outgoing: bytearray = field(default_factory=bytearray)
+    write_deadline: float = 0
     replay_id: str | None = None
     deadline: float = 0
-    server_requests: set[str] = field(default_factory=set)
+    server_requests: dict[str, float] = field(default_factory=dict)
+    deadlines: dict[str, float] = field(default_factory=dict)
+    last_active: float = field(default_factory=time.monotonic)
+
+    def timeout_reason(self, now: float) -> str | None:
+        if self.deadline and now >= self.deadline:
+            return "initialize timed out"
+        if self.write_deadline and now >= self.write_deadline:
+            return "child stdin stalled"
+        if any(now >= end for end in self.deadlines.values()):
+            return "host request timed out"
+        if any(now >= end for end in self.server_requests.values()):
+            return "server request timed out waiting for host"
+        return None
 
 
 class Supervisor:
@@ -44,11 +60,15 @@ class Supervisor:
         *,
         handshake_timeout: float = 15,
         restart_delay: float = 0.25,
+        request_timeout: float = 120,
+        idle_seconds: float = 600,
     ) -> None:
         self.command = command
         self.log = log
         self.handshake_timeout = handshake_timeout
         self.restart_delay = restart_delay
+        self.request_timeout = request_timeout
+        self.idle_seconds = idle_seconds
         self.selector = selectors.DefaultSelector()
         self.child: Child | None = None
         self.incoming = bytearray()
@@ -103,15 +123,25 @@ class Supervisor:
 
     def _tick(self) -> None:
         child = self.child
+        now = time.monotonic()
         if child is not None:
             if child.process.poll() is not None:
                 while len(self.outgoing) < MAX_BUFFER and self._read_child():
                     pass
                 if self.child is not None:
                     self._failed(f"child exited with status {child.process.returncode}")
-            elif child.deadline and time.monotonic() >= child.deadline:
-                self._failed("initialize timed out")
-        if self.child is None and time.monotonic() >= self.restart_at:
+            elif reason := child.timeout_reason(now):
+                self._failed(reason)
+            elif now - child.last_active >= self.idle_seconds and not any((
+                self.pending,
+                self.queued,
+                child.deadline,
+                child.server_requests,
+                child.outgoing,
+            )):
+                logger.info("retiring idle child pid=%s", child.process.pid)
+                self._close_child()
+        if self.child is None and self.pending and now >= self.restart_at:
             self._start_child()
 
     def _start_child(self) -> None:
@@ -176,6 +206,8 @@ class Supervisor:
                 self._failed("child stdin closed")
             return
         del buffer[:written]
+        if source == "input" and self.child is not None:
+            self.child.write_deadline = time.monotonic() + self.request_timeout if buffer else 0
         if not buffer:
             with contextlib.suppress(KeyError):
                 self.selector.unregister(fd)
@@ -204,12 +236,15 @@ class Supervisor:
         if method is None:
             key = json.dumps(request_id)
             if self.child is not None and key in self.child.server_requests:
-                self.child.server_requests.remove(key)
+                del self.child.server_requests[key]
+                self.child.last_active = time.monotonic()
                 self._to_child(message)
             return
-        if len(self.pending) >= MAX_PENDING:
-            if "id" in message:
-                self._error(request_id, -32000, "Too many pending requests")
+        if method == "notifications/cancelled":
+            self._cancel(message)
+            return
+        if "id" in message and len(self.pending) >= MAX_PENDING:
+            self._error(request_id, -32000, "Too many pending requests")
             return
         if "id" in message:
             key = json.dumps(request_id)
@@ -225,6 +260,22 @@ class Supervisor:
         else:
             if method == "initialize":
                 child.deadline = time.monotonic() + self.handshake_timeout
+            self._to_child(message)
+
+    def _cancel(self, message: Json) -> None:
+        params = message.get("params")
+        if not isinstance(params, dict):
+            return
+        key = json.dumps(params.get("requestId"))
+        target = self.pending.get(key)
+        if target is None:
+            return
+        if target in self.queued:
+            self.queued.remove(target)
+            self.queued_bytes -= len(json.dumps(target).encode())
+            del self.pending[key]
+            self._error(target["id"], -32800, "Request cancelled before dispatch")
+        else:
             self._to_child(message)
 
     def _queue(self, message: Json) -> None:
@@ -286,9 +337,12 @@ class Supervisor:
             return
         if "method" in message:
             if "id" in message:
-                child.server_requests.add(json.dumps(request_id))
+                child.server_requests[json.dumps(request_id)] = time.monotonic() + self.request_timeout
         else:
-            original = self.pending.pop(json.dumps(request_id), None)
+            key = json.dumps(request_id)
+            original = self.pending.pop(key, None) if key in child.deadlines else None
+            child.deadlines.pop(key, None)
+            child.last_active = time.monotonic()
             if original is None:
                 logger.warning("discarded response without pending host request")
                 return
@@ -313,6 +367,10 @@ class Supervisor:
         child = self.child
         if child is None or child.process.stdin is None:
             return
+        if "method" in message and "id" in message and (child.replay_id is None or message["id"] != child.replay_id):
+            child.deadlines[json.dumps(message["id"])] = time.monotonic() + self.request_timeout
+        if not child.outgoing:
+            child.write_deadline = time.monotonic() + self.request_timeout
         child.outgoing.extend(json.dumps(message, separators=(",", ":")).encode() + b"\n")
         if len(child.outgoing) > MAX_BUFFER:
             self._failed("child is not consuming input")
@@ -333,9 +391,17 @@ class Supervisor:
     def _failed(self, reason: str) -> None:
         logger.warning("%s; pending=%s", reason, len(self.pending))
         self._close_child()
-        for request in self.pending.values():
+        queued = {json.dumps(message["id"]) for message in self.queued if "id" in message}
+        for key, request in self.pending.items():
             self._error(
-                request["id"], -32001, "Ozon server restarted; request outcome is unknown. Do not retry writes blindly."
+                request["id"],
+                -32001,
+                f"Ozon server restarted ({reason}). "
+                + (
+                    "Request was not dispatched."
+                    if key in queued
+                    else "Request outcome is unknown. Do not retry writes blindly."
+                ),
             )
         self.pending.clear()
         self.queued.clear()
@@ -361,7 +427,11 @@ class Supervisor:
             logger.warning("child pid=%s ignored SIGTERM", process.pid)
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            logger.exception("child pid=%s still present after SIGKILL", process.pid)
+            return
         logger.info("reaped child pid=%s status=%s", process.pid, process.returncode)
 
 
@@ -379,7 +449,13 @@ def main() -> None:
         logger.setLevel(logging.INFO)
         logger.addHandler(handler)
         try:
-            Supervisor([sys.executable, "-m", "ozon_mcp", *sys.argv[1:]], child_log).run()
+            settings = SupervisorSettings()
+            Supervisor(
+                [sys.executable, "-m", "ozon_mcp", *sys.argv[1:]],
+                child_log,
+                request_timeout=settings.supervisor_request_timeout,
+                idle_seconds=settings.idle_seconds,
+            ).run()
         finally:
             handler.close()
             logger.removeHandler(handler)
