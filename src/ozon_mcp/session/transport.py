@@ -425,6 +425,7 @@ class OzonSession:
 
     def _open_context(self, launch_kwargs: dict[str, Any], *, public: bool, fresh: bool) -> None:
         if public:
+            launch_kwargs["display_mode"] = get_settings().display
             self._browser_lease = acquire_browser(self._profile, launch_kwargs, get_settings().public_read_timeout)
             self._context, self._page = self._browser_lease.attach(self._playwright, get_settings().public_read_timeout)
         else:

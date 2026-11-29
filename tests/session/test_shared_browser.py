@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
+import json
 import multiprocessing
 import os
+import select
 import signal
 import socket
 import tempfile
@@ -17,7 +20,8 @@ from playwright.sync_api import sync_playwright
 
 from ozon_mcp.errors import OzonError
 from ozon_mcp.session import transport
-from ozon_mcp.session.shared_browser import _runtime_dir, acquire_browser
+from ozon_mcp.session.private_display import private_display
+from ozon_mcp.session.shared_browser import _report_startup_failure, _runtime_dir, acquire_browser
 from ozon_mcp.settings import OzonSettings
 
 if TYPE_CHECKING:
@@ -156,8 +160,11 @@ def test_dead_profile_owner_is_cleaned_before_start(tmp_path: Path) -> None:
 
 def test_failed_launch_reports_cause_and_allows_retry(tmp_path: Path) -> None:
     options = {"user_data_dir": str(tmp_path), "headless": True, "args": ["--no-sandbox"], "timeout": 10000}
-    with pytest.raises(OzonError, match=r"launch failed.*executable doesn't exist"):
+    log = _runtime_dir(tmp_path).with_suffix(".log")
+    log.symlink_to(tmp_path)
+    with pytest.raises(OzonError, match=r"Could not write owner log.*executable doesn't exist"):
         acquire_browser(tmp_path, {**options, "executable_path": str(tmp_path / "missing-browser")}, 10)
+    log.unlink()
     lease = acquire_browser(tmp_path, options, 15)
     try:
         with sync_playwright() as playwright:
@@ -166,6 +173,79 @@ def test_failed_launch_reports_cause_and_allows_retry(tmp_path: Path) -> None:
     finally:
         lease.close()
         _stop_owner(lease.owner_pid, tmp_path)
+
+
+def test_invalid_display_reports_chromium_cause_and_allows_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DISPLAY", ":65432")
+    options = {"headless": False, "args": ["--no-sandbox"], "timeout": 10000}
+    with pytest.raises(OzonError, match=r"Missing X server or \$DISPLAY") as failure:
+        acquire_browser(tmp_path, options, 10)
+    log = _runtime_dir(tmp_path).with_suffix(".log")
+    assert log.stat().st_mode & 0o777 == 0o600
+    assert json.loads(log.read_bytes())["error"] == str(failure.value).removeprefix("[ozon_error] ")
+    lock = tmp_path / "SingletonLock"
+    if not lock.is_symlink():
+        lock.symlink_to(f"{socket.gethostname()}-2147483647")
+    lease = acquire_browser(tmp_path, {**options, "headless": True}, 15)
+    lease.close()
+    _stop_owner(lease.owner_pid, tmp_path)
+
+
+def test_launch_stderr_is_bounded_and_scrubbed_on_both_channels(tmp_path: Path) -> None:
+    executable = tmp_path / "browser"
+    noise = "界" * 3000 + "\n" + '"\\' * 3000
+    executable.write_text(
+        "#!/bin/sh\ncat >&2 <<'STDERR'\n"
+        f"{noise}\nGPU startup failed for fake-user fake/pass fake%2Fpass ENV_KEY=env-only\n"
+        "failed with [--argument argv-only]\nfailed X-API-Key: header-only\n"
+        """failed {"password": "json-only"}\nfailed {'token': 'repr-only'}\n"""
+        "STDERR\nexit 1\n"
+    )
+    executable.chmod(0o700)
+    options = {
+        "executable_path": str(executable),
+        "args": ["--unrelated-secret=argv-only"],
+        "proxy": {"server": "http://localhost:12345", "username": "fake-user", "password": "fake/pass"},
+    }
+    with pytest.raises(OzonError, match="GPU startup failed") as failure:
+        acquire_browser(tmp_path, options, 10)
+    frame = _runtime_dir(tmp_path).with_suffix(".log").read_bytes()
+    assert frame.endswith(b"\n")
+    assert len(frame) <= 4096
+    assert json.loads(frame)["error"] == str(failure.value).removeprefix("[ozon_error] ")
+    assert all(
+        secret not in frame
+        for secret in (
+            b"fake-user",
+            b"fake/pass",
+            b"fake%2Fpass",
+            b"json-only",
+            b"repr-only",
+            b"argv-only",
+            b"env-only",
+            b"header-only",
+        )
+    )
+
+
+def test_disconnected_peer_does_not_hide_failure_from_queued_clients(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    base = tmp_path / "owner"
+    address = "owner.sock"
+    with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as waiting:
+        listener.bind(address)
+        listener.listen()
+        with socket.socket(socket.AF_UNIX) as abandoned:
+            abandoned.connect(address)
+        waiting.connect(address)
+        waiting.sendall(b"fingerprint\n")
+        _report_startup_failure(listener, base, RuntimeError("missing executable"), {})
+        waiting.settimeout(1)
+        assert "missing executable" in json.loads(waiting.recv(4096))["error"]
 
 
 def test_profile_alias_uses_the_same_owner_address(tmp_path: Path) -> None:
@@ -213,3 +293,182 @@ def test_first_call_after_owner_exit_reconnects(monkeypatch: pytest.MonkeyPatch,
         session.close()
         if owner is not None:
             _stop_owner(owner, tmp_path)
+
+
+def _children(pid: int) -> list[int]:
+    return [int(child) for child in Path(f"/proc/{pid}/task/{pid}/children").read_text(encoding="utf-8").split()]
+
+
+@pytest.mark.parametrize("stop_signal", [signal.SIGTERM, signal.SIGKILL])
+def test_private_display_lifetime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stop_signal: signal.Signals) -> None:
+    monkeypatch.setenv("DISPLAY", ":65534")
+    options = {"display_mode": "private", "headless": False, "timeout": 10000}
+    lease = acquire_browser(tmp_path, options, 15)
+    try:
+        monkeypatch.setenv("DISPLAY", ":65533")
+        second = acquire_browser(tmp_path, options, 10)
+        try:
+            assert second.owner_pid == lease.owner_pid
+            with sync_playwright() as playwright:
+                _context, page = second.attach(playwright, 10)
+                assert page.evaluate("location.hash") == f"#{second.token}"
+        finally:
+            second.close()
+        base = _runtime_dir(tmp_path)
+        (auth,) = base.parent.glob(f"{base.name}.*.Xauthority")
+        assert auth.stat().st_mode & 0o077 == 0
+        (x_pid,) = (
+            pid
+            for child in _children(lease.owner_pid)
+            for pid in _children(child)
+            if Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip() == "Xvfb"
+        )
+        server_fd = os.pidfd_open(x_pid)
+    finally:
+        lease.close()
+        os.kill(lease.owner_pid, stop_signal)
+    try:
+        assert select.select([server_fd], [], [], 10)[0]
+    finally:
+        os.close(server_fd)
+    deadline = time.monotonic() + 10
+    while auth.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not auth.exists()
+
+
+def test_private_x_server_requires_cookie_and_releases_socket(tmp_path: Path) -> None:
+    with private_display(tmp_path / "browser", {"CUSTOM": "retained", "WAYLAND_DISPLAY": "old"}) as environment:
+        assert environment["CUSTOM"] == "retained"
+        assert "WAYLAND_DISPLAY" not in environment
+        number = environment["DISPLAY"][1:]
+        x_socket = Path("/tmp/.X11-unix") / f"X{number}"  # ruff: ignore[hardcoded-temp-file] - X11 socket
+        with socket.socket(socket.AF_UNIX) as unauthenticated:
+            unauthenticated.settimeout(2)
+            unauthenticated.connect(str(x_socket))
+            # Little-endian X11 setup request with empty authentication fields.
+            unauthenticated.sendall(bytes.fromhex("6c 00 0b 00 00 00 00 00 00 00 00 00"))
+            assert unauthenticated.recv(1) == b"\x00"
+    assert not x_socket.exists()
+
+
+@pytest.mark.parametrize("socket_only", [False, True], ids=["native", "socket-only"])
+def test_public_session_reconnects_after_private_browser_crash(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, socket_only: bool
+) -> None:
+    if socket_only:
+        monkeypatch.delattr(os, "pidfd_open", raising=False)
+    else:
+        if not hasattr(os, "pidfd_open"):
+            pytest.skip("pidfd_open unavailable")
+        try:
+            os.close(os.pidfd_open(os.getpid()))
+        except OSError as exc:
+            if exc.errno in {errno.ENOSYS, errno.EPERM, errno.EACCES, errno.ENODEV}:
+                pytest.skip(f"pidfd_open unavailable: {exc}")
+            raise
+    (tmp_path / "Default").mkdir()
+    monkeypatch.setenv("DISPLAY", ":65534")
+    monkeypatch.setattr(transport, "get_settings", lambda: OzonSettings(storefront="public", display="private"))
+    session = transport.OzonSession(profile_dir=tmp_path)
+    old_lease = None
+    try:
+        session._launch_browser()
+        old_lease = session._browser_lease
+        assert old_lease is not None
+        browser_pid = int((tmp_path / "SingletonLock").readlink().name.rsplit("-", 1)[1])
+        if socket_only:
+            assert old_lease._browser_fd is None
+            os.kill(browser_pid, signal.SIGKILL)
+            assert select.select([old_lease.connection], [], [], 10)[0]
+            assert not old_lease.is_alive()
+        else:
+            assert old_lease._browser_fd is not None
+            os.kill(old_lease.owner_pid, signal.SIGSTOP)
+            try:
+                os.kill(browser_pid, signal.SIGKILL)
+                assert select.select([old_lease._browser_fd], [], [], 10)[0]
+                assert not select.select([old_lease.connection], [], [], 0)[0]
+                assert not old_lease.is_alive()
+            finally:
+                os.kill(old_lease.owner_pid, signal.SIGCONT)
+        session._launch_browser()
+        assert session._browser_lease is not None
+        assert session._browser_lease.owner_pid != old_lease.owner_pid
+        assert session._page.evaluate("location.hash") == f"#{session._browser_lease.token}"
+    finally:
+        lease = session._browser_lease
+        session.close()
+        if lease is not None and lease is not old_lease:
+            _stop_owner(lease.owner_pid, tmp_path)
+
+
+def _start_blocked_display(base: Path) -> None:
+    with private_display(base):
+        raise AssertionError("The stalled Xvfb reported readiness.")
+
+
+def test_killed_owner_during_display_startup_reaps_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    executable = tmp_path / "Xvfb"
+    pidfile = tmp_path / "starting-server"
+    executable.write_text(
+        '#!/bin/sh\necho "$$" > "$PIDFILE.tmp"\n/bin/mv "$PIDFILE.tmp" "$PIDFILE"\nexec /bin/sleep 60\n'
+    )
+    executable.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("PIDFILE", str(pidfile))
+    owner = multiprocessing.get_context("spawn").Process(target=_start_blocked_display, args=(tmp_path / "browser",))
+    owner.start()
+    try:
+        deadline = time.monotonic() + 4
+        while not pidfile.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        pid = int(pidfile.read_text())
+    finally:
+        owner.kill()
+        owner.join(5)
+    deadline = time.monotonic() + 5
+    while Path(f"/proc/{pid}").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not Path(f"/proc/{pid}").exists()
+    assert not list(tmp_path.glob("*.Xauthority"))
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_private_display_startup_cause_reaches_client_and_log(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, installed: bool
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    if installed:
+        executable = tmp_path / "Xvfb"
+        executable.write_text(
+            "#!/bin/sh\n/usr/bin/head -c 131072 /dev/zero >&2\n"
+            "echo >&2\necho 'Fatal server error: no available display sockets token=private-value' >&2\nexit 1\n"
+        )
+        executable.chmod(0o700)
+    expected = "no available display sockets" if installed else "requires Xvfb on PATH"
+    with pytest.raises(OzonError, match=expected) as failure:
+        acquire_browser(tmp_path, {"display_mode": "private", "headless": False}, 10)
+    frame = _runtime_dir(tmp_path).with_suffix(".log").read_bytes()
+    assert len(frame) <= 4096
+    assert b"private-value" not in frame
+    assert json.loads(frame)["error"] == str(failure.value).removeprefix("[ozon_error] ")
+
+
+def test_private_display_drains_post_ready_stderr_without_disk_growth(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    executable = tmp_path / "Xvfb"
+    executable.write_text(
+        "#!/bin/sh\necho 22\n/usr/bin/head -c 1048576 /dev/zero >&2\n"
+        '/usr/bin/readlink /proc/self/fd/2 > "$STDERR_TARGET"\nexec /bin/sleep 60\n'
+    )
+    executable.chmod(0o700)
+    output = tmp_path / "target"
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("STDERR_TARGET", str(output))
+    with private_display(tmp_path / "browser"):
+        deadline = time.monotonic() + 4
+        while not (output.exists() and output.stat().st_size) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert output.read_text().startswith("pipe:")
