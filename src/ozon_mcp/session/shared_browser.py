@@ -259,7 +259,7 @@ def _startup_detail(error: Exception, options: dict[str, Any]) -> str:
     detail = "\n".join(causes) or next(iter(lines), "Browser startup failed.")
     detail = re.sub(r"\b[\w+.-]+://\S+", "[url]", detail)
     detail = re.sub(
-        r"(?i)\b(authorization|cookie|(?:x-)?api[-_]key|password|token|secret)\s*[:=].*", "[redacted]", detail
+        r"(?i)\b(authorization|cookie|(?:x-)?api[-_]key|password|token|secret)['\"]?\s*[:=].*", "[redacted]", detail
     )
     detail = re.sub(r"(?:--[\w-]+|\b[A-Za-z_]\w*=).*", " [redacted]", detail, flags=re.MULTILINE)
     for secret in sorted(filter(None, (options.get("proxy") or {}).values()), key=len, reverse=True):

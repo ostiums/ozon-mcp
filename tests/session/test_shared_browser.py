@@ -197,14 +197,17 @@ def test_launch_stderr_is_bounded_and_scrubbed_on_both_channels(tmp_path: Path) 
     executable = tmp_path / "browser"
     noise = "界" * 3000 + "\n" + '"\\' * 3000
     executable.write_text(
-        "#!/bin/sh\nprintf '%s\\n' '" + noise + "' 'GPU startup failed for fake-user fake-password ENV_KEY=env-only' "
-        "'failed with [--argument argv-only]' 'failed X-API-Key: header-only' >&2\nexit 1\n"
+        "#!/bin/sh\ncat >&2 <<'STDERR'\n"
+        f"{noise}\nGPU startup failed for fake-user fake/pass fake%2Fpass ENV_KEY=env-only\n"
+        "failed with [--argument argv-only]\nfailed X-API-Key: header-only\n"
+        """failed {"password": "json-only"}\nfailed {'token': 'repr-only'}\n"""
+        "STDERR\nexit 1\n"
     )
     executable.chmod(0o700)
     options = {
         "executable_path": str(executable),
         "args": ["--unrelated-secret=argv-only"],
-        "proxy": {"server": "http://localhost:12345", "username": "fake-user", "password": "fake-password"},
+        "proxy": {"server": "http://localhost:12345", "username": "fake-user", "password": "fake/pass"},
     }
     with pytest.raises(OzonError, match="GPU startup failed") as failure:
         acquire_browser(tmp_path, options, 10)
@@ -213,7 +216,17 @@ def test_launch_stderr_is_bounded_and_scrubbed_on_both_channels(tmp_path: Path) 
     assert len(frame) <= 4096
     assert json.loads(frame)["error"] == str(failure.value).removeprefix("[ozon_error] ")
     assert all(
-        secret not in frame for secret in (b"fake-user", b"fake-password", b"argv-only", b"env-only", b"header-only")
+        secret not in frame
+        for secret in (
+            b"fake-user",
+            b"fake/pass",
+            b"fake%2Fpass",
+            b"json-only",
+            b"repr-only",
+            b"argv-only",
+            b"env-only",
+            b"header-only",
+        )
     )
 
 
