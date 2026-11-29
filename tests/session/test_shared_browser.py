@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import multiprocessing
@@ -344,6 +345,15 @@ def test_public_session_reconnects_after_private_browser_crash(
 ) -> None:
     if socket_only:
         monkeypatch.delattr(os, "pidfd_open", raising=False)
+    else:
+        if not hasattr(os, "pidfd_open"):
+            pytest.skip("pidfd_open unavailable")
+        try:
+            os.close(os.pidfd_open(os.getpid()))
+        except OSError as exc:
+            if exc.errno in {errno.ENOSYS, errno.EPERM, errno.EACCES, errno.ENODEV}:
+                pytest.skip(f"pidfd_open unavailable: {exc}")
+            raise
     (tmp_path / "Default").mkdir()
     monkeypatch.setenv("DISPLAY", ":65534")
     monkeypatch.setattr(transport, "get_settings", lambda: OzonSettings(storefront="public", display="private"))
@@ -354,11 +364,13 @@ def test_public_session_reconnects_after_private_browser_crash(
         old_lease = session._browser_lease
         assert old_lease is not None
         browser_pid = int((tmp_path / "SingletonLock").readlink().name.rsplit("-", 1)[1])
-        if old_lease._browser_fd is None:
+        if socket_only:
+            assert old_lease._browser_fd is None
             os.kill(browser_pid, signal.SIGKILL)
             assert select.select([old_lease.connection], [], [], 10)[0]
             assert not old_lease.is_alive()
         else:
+            assert old_lease._browser_fd is not None
             os.kill(old_lease.owner_pid, signal.SIGSTOP)
             try:
                 os.kill(browser_pid, signal.SIGKILL)
