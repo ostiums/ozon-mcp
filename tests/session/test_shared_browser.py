@@ -309,7 +309,9 @@ def _start_blocked_display(base: Path) -> None:
 def test_killed_owner_during_display_startup_reaps_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     executable = tmp_path / "Xvfb"
     pidfile = tmp_path / "starting-server"
-    executable.write_text('#!/bin/sh\necho "$$" > "$PIDFILE"\nexec /bin/sleep 60\n')
+    executable.write_text(
+        '#!/bin/sh\necho "$$" > "$PIDFILE.tmp"\n/bin/mv "$PIDFILE.tmp" "$PIDFILE"\nexec /bin/sleep 60\n'
+    )
     executable.chmod(0o700)
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("PIDFILE", str(pidfile))
