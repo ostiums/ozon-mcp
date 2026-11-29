@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - disposable lock owner
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
@@ -80,3 +82,12 @@ def test_leftover_sockets_without_a_lock_are_removed(tmp_path: Path) -> None:
     removed = clear_dead_profile_lock(tmp_path, hostname="this-host")
     assert removed == ("SingletonSocket",)
     assert not (tmp_path / "SingletonSocket").exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfds required")
+def test_exited_unreaped_owner_is_removed(tmp_path: Path) -> None:
+    with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        (tmp_path / "SingletonLock").symlink_to(f"this-host-{child.pid}")
+        clear_dead_profile_lock(tmp_path, hostname="this-host")
+        assert not (tmp_path / "SingletonLock").is_symlink()

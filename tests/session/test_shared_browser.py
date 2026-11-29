@@ -10,8 +10,11 @@ import os
 import select
 import signal
 import socket
+import sys
 import tempfile
+import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -19,9 +22,9 @@ import pytest
 from playwright.sync_api import sync_playwright
 
 from ozon_mcp.errors import OzonError
-from ozon_mcp.session import transport
+from ozon_mcp.session import shared_browser, transport
 from ozon_mcp.session.private_display import private_display
-from ozon_mcp.session.shared_browser import _report_startup_failure, _runtime_dir, acquire_browser
+from ozon_mcp.session.shared_browser import _matches_browser, _report_startup_failure, _runtime_dir, acquire_browser
 from ozon_mcp.settings import OzonSettings
 
 if TYPE_CHECKING:
@@ -299,6 +302,16 @@ def _children(pid: int) -> list[int]:
     return [int(child) for child in Path(f"/proc/{pid}/task/{pid}/children").read_text(encoding="utf-8").split()]
 
 
+def _display_pid(owner: int) -> int:
+    (display,) = (
+        pid
+        for child in _children(owner)
+        for pid in _children(child)
+        if Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip() == "Xvfb"
+    )
+    return display
+
+
 @pytest.mark.parametrize("stop_signal", [signal.SIGTERM, signal.SIGKILL])
 def test_private_display_lifetime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stop_signal: signal.Signals) -> None:
     monkeypatch.setenv("DISPLAY", ":65534")
@@ -317,13 +330,7 @@ def test_private_display_lifetime(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
         base = _runtime_dir(tmp_path)
         (auth,) = base.parent.glob(f"{base.name}.*.Xauthority")
         assert auth.stat().st_mode & 0o077 == 0
-        (x_pid,) = (
-            pid
-            for child in _children(lease.owner_pid)
-            for pid in _children(child)
-            if Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip() == "Xvfb"
-        )
-        server_fd = os.pidfd_open(x_pid)
+        server_fd = os.pidfd_open(_display_pid(lease.owner_pid))
     finally:
         lease.close()
         os.kill(lease.owner_pid, stop_signal)
@@ -352,21 +359,38 @@ def test_private_x_server_requires_cookie_and_releases_socket(tmp_path: Path) ->
     assert not x_socket.exists()
 
 
-@pytest.mark.parametrize("socket_only", [False, True], ids=["native", "socket-only"])
+def _kill_display(pid: int) -> None:
+    fd = os.pidfd_open(pid)
+    try:
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+        assert select.select([fd], [], [], 5)[0]
+    finally:
+        os.close(fd)
+
+
+def _require_pidfds() -> None:
+    if not hasattr(os, "pidfd_open"):
+        pytest.skip("pidfd_open unavailable")
+    try:
+        os.close(os.pidfd_open(os.getpid()))
+    except OSError as exc:
+        if exc.errno in {errno.ENOSYS, errno.EPERM, errno.EACCES, errno.ENODEV}:
+            pytest.skip(f"pidfd_open unavailable: {exc}")
+        raise
+
+
+@pytest.mark.parametrize(
+    ("socket_only", "fault"),
+    [(False, "browser"), (True, "browser"), (False, "display")],
+    ids=["native", "socket-only", "display"],
+)
 def test_public_session_reconnects_after_private_browser_crash(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, socket_only: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, socket_only: bool, fault: str
 ) -> None:
     if socket_only:
-        monkeypatch.delattr(os, "pidfd_open", raising=False)
+        monkeypatch.setattr(shared_browser, "_pidfd", lambda _pid: None)
     else:
-        if not hasattr(os, "pidfd_open"):
-            pytest.skip("pidfd_open unavailable")
-        try:
-            os.close(os.pidfd_open(os.getpid()))
-        except OSError as exc:
-            if exc.errno in {errno.ENOSYS, errno.EPERM, errno.EACCES, errno.ENODEV}:
-                pytest.skip(f"pidfd_open unavailable: {exc}")
-            raise
+        _require_pidfds()
     (tmp_path / "Default").mkdir()
     monkeypatch.setenv("DISPLAY", ":65534")
     monkeypatch.setattr(transport, "get_settings", lambda: OzonSettings(storefront="public", display="private"))
@@ -377,7 +401,13 @@ def test_public_session_reconnects_after_private_browser_crash(
         old_lease = session._browser_lease
         assert old_lease is not None
         browser_pid = int((tmp_path / "SingletonLock").readlink().name.rsplit("-", 1)[1])
-        if socket_only:
+        display_pid = _display_pid(old_lease.owner_pid)
+        if fault == "display":
+            assert old_lease._browser_fd is not None
+            _kill_display(display_pid)
+            assert select.select([old_lease._browser_fd], [], [], 10)[0]
+            assert not old_lease.is_alive()
+        elif socket_only:
             assert old_lease._browser_fd is None
             os.kill(browser_pid, signal.SIGKILL)
             assert select.select([old_lease.connection], [], [], 10)[0]
@@ -395,6 +425,7 @@ def test_public_session_reconnects_after_private_browser_crash(
         session._launch_browser()
         assert session._browser_lease is not None
         assert session._browser_lease.owner_pid != old_lease.owner_pid
+        assert _display_pid(session._browser_lease.owner_pid) != display_pid
         assert session._page.evaluate("location.hash") == f"#{session._browser_lease.token}"
     finally:
         lease = session._browser_lease
@@ -472,3 +503,217 @@ def test_private_display_drains_post_ready_stderr_without_disk_growth(
         while not (output.exists() and output.stat().st_size) and time.monotonic() < deadline:
             time.sleep(0.02)
         assert output.read_text().startswith("pipe:")
+
+
+def test_suspended_owner_reports_local_timeout_and_preserves_peer(tmp_path: Path) -> None:
+    options = {"headless": True, "timeout": 10000}
+    lease = acquire_browser(tmp_path, options, 15)
+    try:
+        with sync_playwright() as playwright:
+            _context, page = lease.attach(playwright, 10)
+            os.kill(lease.owner_pid, signal.SIGSTOP)
+            try:
+                with pytest.raises(OzonError, match="profile_owner_timeout"):
+                    acquire_browser(tmp_path, options, 0.3)
+                assert page.evaluate("21 * 2") == 42
+            finally:
+                os.kill(lease.owner_pid, signal.SIGCONT)
+    finally:
+        lease.close()
+        _stop_owner(lease.owner_pid, tmp_path)
+
+
+@pytest.mark.parametrize("stalled", ["browser", "driver"])
+def test_stalled_browser_owner_releases_profile_after_last_disconnect(tmp_path: Path, stalled: str) -> None:
+    options = {"headless": False, "display_mode": "private", "timeout": 4000}
+    lease = acquire_browser(tmp_path, options, 15)
+    base = _runtime_dir(tmp_path)
+    (authority,) = base.parent.glob(f"{base.name}.*.Xauthority")
+    (driver,) = (
+        pid for pid in _children(lease.owner_pid) if b"run-driver" in Path(f"/proc/{pid}/cmdline").read_bytes()
+    )
+    (browser,) = (pid for pid in _children(driver) if b"--user-data-dir=" in Path(f"/proc/{pid}/cmdline").read_bytes())
+    with ExitStack() as stack:
+        fds = [os.pidfd_open(pid) for pid in (lease.owner_pid, driver, browser)]
+        for fd in fds:
+            stack.callback(os.close, fd)
+        target = fds[2 if stalled == "browser" else 1]
+        signal.pidfd_send_signal(target, signal.SIGSTOP)
+        try:
+            with pytest.raises(OzonError, match="profile_owner_timeout"):
+                acquire_browser(tmp_path, options, 6)
+            assert not select.select(fds, [], [], 0)[0]
+            lease.close()
+            replacement = acquire_browser(tmp_path, options, 15)
+            try:
+                assert replacement.owner_pid != lease.owner_pid
+                with sync_playwright() as playwright:
+                    _context, page = replacement.attach(playwright, 5)
+                    assert page.evaluate("location.hash") == f"#{replacement.token}"
+                assert all(select.select([fd], [], [], 2)[0] for fd in fds)
+                assert not authority.exists()
+                assert json.loads(base.with_suffix(".log").read_bytes())["error"].startswith("Retired stalled")
+            finally:
+                replacement.close()
+                _stop_owner(replacement.owner_pid, tmp_path)
+        finally:
+            lease.close()
+            if not select.select([target], [], [], 0)[0]:
+                signal.pidfd_send_signal(target, signal.SIGCONT)
+            if not select.select([fds[0]], [], [], 0)[0]:
+                _stop_owner(lease.owner_pid, tmp_path)
+
+
+def test_partial_handshake_expires_while_peer_remains_attached(tmp_path: Path) -> None:
+    options = {"headless": True, "timeout": 10000}
+    lease = acquire_browser(tmp_path, options, 15)
+    try:
+        with socket.socket(socket.AF_UNIX) as partial:
+            partial.connect(str(_runtime_dir(tmp_path).with_suffix(".sock")))
+            partial.sendall(b"unfinished")
+            partial.settimeout(6)
+            assert partial.recv(1) == b""
+        with sync_playwright() as playwright:
+            _context, page = lease.attach(playwright, 5)
+            assert page.evaluate("location.hash") == f"#{lease.token}"
+    finally:
+        lease.close()
+        _stop_owner(lease.owner_pid, tmp_path)
+
+
+def test_slow_owner_reply_has_one_elapsed_deadline(tmp_path: Path) -> None:
+    address = str(_runtime_dir(tmp_path).with_suffix(".sock"))
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(address)
+        listener.listen()
+
+        def delayed_reply() -> None:
+            connection, _address = listener.accept()
+            with connection:
+                connection.recv(1024)
+                for _ in range(30):
+                    try:
+                        connection.sendall(b" ")
+                    except BrokenPipeError:
+                        return
+                    time.sleep(0.05)
+
+        thread = threading.Thread(target=delayed_reply)
+        thread.start()
+        try:
+            start = time.monotonic()
+            with pytest.raises(OzonError, match="profile_owner_timeout"):
+                acquire_browser(tmp_path, {}, 0.3)
+            assert time.monotonic() - start < 1.0
+        finally:
+            thread.join()
+            Path(address).unlink()
+
+
+def test_prelaunch_browser_match_requires_its_launch_marker(tmp_path: Path) -> None:
+    marker = b"--ozon-mcp-owner=fresh-random-value"
+    profile_arg = b"--user-data-dir=" + os.fsencode(tmp_path)
+    assert _matches_browser(1, b"chrome " + profile_arg + b" " + marker + b" ", marker, None)
+    assert _matches_browser(1, b"chrome\0" + profile_arg + b"\0" + marker + b"\0", marker, None)
+    assert not _matches_browser(1, b"chrome\0" + profile_arg + b" other\0", marker, None)
+    assert not _matches_browser(1, b"chrome\0--flag=x " + profile_arg + b" x\0", marker, None)
+    assert not _matches_browser(1, b"chrome " + marker + b"-other ", marker, None)
+
+
+@pytest.mark.parametrize(
+    "suffix", ["", "two/parts", "id with space", "id\x00control", "id?query", "id#fragment", "id\nextra", "id\v"]
+)
+def test_endpoint_requires_single_browser_id(tmp_path: Path, suffix: str) -> None:
+    (tmp_path / "DevToolsActivePort").write_text("9222\n/devtools/browser/" + suffix)
+    with pytest.raises(OzonError, match="valid local debugging endpoint"):
+        shared_browser._endpoint(tmp_path)
+
+
+def _short_idle_owner(profile: Path) -> None:
+    shared_browser._IDLE_SECONDS = 0.5
+    shared_browser._HANDSHAKE_SECONDS = 20
+    shared_browser._serve(
+        _runtime_dir(profile), {"headless": True, "user_data_dir": str(profile), "timeout": 10000}, threading.Event()
+    )
+
+
+def test_partial_handshake_does_not_extend_unleased_owner_idle_lifetime(tmp_path: Path) -> None:
+    owner = multiprocessing.get_context("spawn").Process(target=_short_idle_owner, args=(tmp_path,))
+    owner.start()
+    try:
+        address = _runtime_dir(tmp_path).with_suffix(".sock")
+        deadline = time.monotonic() + 10
+        while not address.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        with socket.socket(socket.AF_UNIX) as partial:
+            partial.connect(str(address))
+            partial.sendall(b"unfinished")
+            owner.join(10)
+            assert owner.exitcode == 0
+            assert partial.recv(1) == b""
+    finally:
+        if owner.is_alive():
+            owner.terminate()
+            owner.join(5)
+
+
+def test_stalled_driver_during_launch_releases_its_chrome_before_cdp(tmp_path: Path) -> None:
+    started = tmp_path / "starting"
+    proceed = tmp_path / "proceed"
+    wrapper = tmp_path / "launch"
+    with ExitStack() as stack:
+        playwright = stack.enter_context(sync_playwright())
+        executable = playwright.chromium.executable_path
+        wrapper.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys, time\nfrom pathlib import Path\n"
+            f"Path({str(started)!r}).write_text(f'{{os.getpid()}} {{os.getppid()}}')\n"
+            f"while not Path({str(proceed)!r}).exists(): time.sleep(0.02)\n"
+            f"os.execv({executable!r}, [{executable!r}, *sys.argv[1:]])\n"
+        )
+        wrapper.chmod(0o700)
+        options = {"headless": True, "executable_path": str(wrapper), "timeout": 4000}
+        with pytest.raises(OzonError, match="profile_owner_timeout"):
+            acquire_browser(tmp_path, options, 1)
+        browser, driver = map(int, started.read_text().split())
+        assert browser in _children(driver)
+        browser_fd = os.pidfd_open(browser)
+        stack.callback(os.close, browser_fd)
+        driver_fd = os.pidfd_open(driver)
+        stack.callback(os.close, driver_fd)
+        signal.pidfd_send_signal(driver_fd, signal.SIGSTOP)
+        try:
+            proceed.touch()
+            deadline = time.monotonic() + 3
+            while not (tmp_path / "DevToolsActivePort").exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert (tmp_path / "DevToolsActivePort").exists()
+            replacement = acquire_browser(tmp_path, options, 15)
+            try:
+                _context, page = replacement.attach(playwright, 5)
+                assert page.evaluate("location.hash") == f"#{replacement.token}"
+                assert select.select([browser_fd], [], [], 0)[0]
+                assert select.select([driver_fd], [], [], 0)[0]
+            finally:
+                replacement.close()
+                _stop_owner(replacement.owner_pid, tmp_path)
+        finally:
+            if not select.select([driver_fd], [], [], 0)[0]:
+                signal.pidfd_send_signal(driver_fd, signal.SIGCONT)
+
+
+def test_watchdog_recognizes_browser_with_high_numbered_pidfd() -> None:
+    fd = os.pidfd_open(os.getpid())
+    try:
+        try:
+            high_fd = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 1024)
+        except OSError as exc:
+            if exc.errno in {errno.EINVAL, errno.EMFILE}:
+                pytest.skip("fd limit below FD_SETSIZE")
+            raise
+        try:
+            assert _matches_browser(os.getpid(), b"", b"marker", (os.getpid(), high_fd))
+        finally:
+            os.close(high_fd)
+    finally:
+        os.close(fd)

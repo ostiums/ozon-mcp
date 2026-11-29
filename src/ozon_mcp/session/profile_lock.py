@@ -1,6 +1,7 @@
 """Remove a Chromium profile lock only when its owner is demonstrably dead."""
 
 import os
+import select
 import socket
 from collections.abc import Callable
 from pathlib import Path
@@ -11,15 +12,33 @@ _LOCK_NAMES = ("SingletonLock", "SingletonCookie", "SingletonSocket")
 _LEFTOVERS = ("SingletonCookie", "SingletonSocket")
 
 
+def pidfd_exited(fd: int, timeout_ms: int = 0) -> bool:
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    return bool(poll.poll(timeout_ms))
+
+
 def pid_is_live(pid: int) -> bool:
     """True when the pid exists or the check itself is inconclusive."""
     if pid <= 0:
         return False
+    if hasattr(os, "pidfd_open"):
+        try:
+            fd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            return False
+        except (OSError, OverflowError):
+            pass
+        else:
+            try:
+                return not pidfd_exited(fd)
+            finally:
+                os.close(fd)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    except OSError:
+    except (OSError, OverflowError):
         return True
     return True
 
