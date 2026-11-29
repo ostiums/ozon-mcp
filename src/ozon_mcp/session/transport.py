@@ -697,10 +697,14 @@ class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser ope
             ):
                 logger.warning("session went anonymous upstream; refusing to persist it")
                 return
-            rotated = []
+            rotated: list[dict[str, Any]] = []
             for key, c in jar.items():
                 previous = self._synced.get(key, {})
-                if previous.get("value") == c.value:
+                previous_expiry = previous.get("expires", -1)
+                expires = c.expires
+                if expires is None:
+                    expires = -1 if c.discard else previous_expiry
+                if previous.get("value") == c.value and int(previous_expiry) == int(expires):
                     continue
                 cookie = {**previous, "name": c.name, "value": c.value, "domain": c.domain, "path": c.path}
                 cookie["secure"] = previous.get("secure", False) or c.secure
@@ -709,8 +713,7 @@ class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser ope
                     or c.has_nonstandard_attr("HttpOnly")
                     or c.get_nonstandard_attr("http_only") == "True"
                 )
-                if c.expires is not None:
-                    cookie["expires"] = c.expires
+                cookie["expires"] = expires
                 rotated.append(cookie)
             if not rotated:
                 return

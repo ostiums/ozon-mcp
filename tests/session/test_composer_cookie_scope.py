@@ -92,6 +92,16 @@ def test_composer_copies_only_applicable_cookies_with_their_original_scope(
         assert rotated["secure"]
         assert rotated["httpOnly"]
         assert rotated["sameSite"] == "Strict"
+        # An explicit session cookie in libcurl has no expiration and discard=True,
+        # including when the response updates only the lifetime of the same value.
+        token.discard = True
+        session.save_state()
+        session_only = next(c for c in context.cookies(COMPOSER_URL) if c["name"] == "__Secure-refresh-token")
+        assert session_only["expires"] == -1
+        assert session_only["value"] == rotated["value"]
+        assert session_only["secure"]
+        assert session_only["httpOnly"]
+        assert session_only["sameSite"] == "Strict"
         session._http.close()
         browser.close()
 
