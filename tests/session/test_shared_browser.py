@@ -453,3 +453,22 @@ def test_private_display_startup_cause_reaches_client_and_log(
     assert len(frame) <= 4096
     assert b"private-value" not in frame
     assert json.loads(frame)["error"] == str(failure.value).removeprefix("[ozon_error] ")
+
+
+def test_private_display_drains_post_ready_stderr_without_disk_growth(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    executable = tmp_path / "Xvfb"
+    executable.write_text(
+        "#!/bin/sh\necho 22\n/usr/bin/head -c 1048576 /dev/zero >&2\n"
+        '/usr/bin/readlink /proc/self/fd/2 > "$STDERR_TARGET"\nexec /bin/sleep 60\n'
+    )
+    executable.chmod(0o700)
+    output = tmp_path / "target"
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("STDERR_TARGET", str(output))
+    with private_display(tmp_path / "browser"):
+        deadline = time.monotonic() + 4
+        while not (output.exists() and output.stat().st_size) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert output.read_text().startswith("pipe:")
