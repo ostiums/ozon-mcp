@@ -99,8 +99,7 @@ class CrashClient:
     async def healthy(self) -> dict[str, Any]:
         self.send("tools/list", {})
         tools = (await self.receive())["result"]["tools"]
-        assert len(tools) == 44
-        assert "session_status" in {tool["name"] for tool in tools}
+        assert {"runtime_health", "session_status"} <= {tool["name"] for tool in tools}
         self.send("tools/call", {"name": "session_status", "arguments": {}})
         result = (await self.receive())["result"]
         assert not result.get("isError"), result

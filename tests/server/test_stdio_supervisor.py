@@ -23,6 +23,7 @@ count = int(state.read_text()) + 1 if state.exists() else 1
 state.write_text(str(count))
 ready = False
 initialized = False
+replies = []
 mode = os.environ.get("FAKE_MODE", "")
 for line in sys.stdin:
     message = json.loads(line)
@@ -38,12 +39,28 @@ for line in sys.stdin:
     elif method == "notifications/initialized":
         initialized = True
         continue
-    elif method == "hold":
+    elif method == "tools/call" and message.get("params", {}).get("name") == "hang":
+        with open(str(state) + ".writes", "a") as output:
+            output.write("call\\n")
+        continue
+    elif method == "hold" or (method and method.startswith("notifications/")):
         continue
     elif method == "crash":
         with open(str(state) + ".writes", "a") as output:
             output.write("write\\n")
         os._exit(7)
+    elif method == "prompt":
+        print(json.dumps({"jsonrpc": "2.0", "id": "roots", "method": "roots/list"}), flush=True)
+        result = {}
+    elif method is None:
+        replies.append([request_id, message["result"]])
+        continue
+    elif method == "replies":
+        result = replies
+    elif method == "cancel-prompt":
+        print(json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                          "params": {"requestId": "roots", "reason": "gone"}}), flush=True)
+        result = {}
     elif method == "bad_stdout":
         print("not protocol", flush=True)
         continue
@@ -59,7 +76,15 @@ for line in sys.stdin:
 
 
 class PipeClient:
-    def __init__(self, tmp_path: Path, mode: str = "", executable: Path | None = None) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        mode: str = "",
+        executable: Path | None = None,
+        *,
+        request_timeout: float = 120,
+        idle_seconds: float = 600,
+    ) -> None:
         self.script = tmp_path / "child.py"
         self.script.write_text(CHILD)
         self.state = tmp_path / "starts"
@@ -71,7 +96,7 @@ class PipeClient:
             f"logging.basicConfig(filename={str(self.log)!r},level=logging.INFO); "
             f"log=open({str(self.log)!r},'ab',buffering=0); "
             f"Supervisor([{str(executable or sys.executable)!r},{str(self.script)!r}],"
-            "log,handshake_timeout=.4,restart_delay=.03).run()"
+            f"log,handshake_timeout=.4,restart_delay=.03,request_timeout={request_timeout},idle_seconds={idle_seconds}).run()"
         )
         self.process = subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true]
             [sys.executable, "-c", bootstrap],
@@ -207,7 +232,9 @@ def test_replay_timeout_fails_requests_then_recovers_on_same_pipe(tmp_path: Path
     try:
         client.initialize()
         assert "error" in client.request(2, "crash")
-        assert client.request(3, "tools/list")["error"]["code"] == -32001
+        failure = client.request(3, "tools/list")["error"]
+        assert failure["code"] == -32001
+        assert "not dispatched" in failure["message"]
         assert client.recovered()["generation"] == 3
     finally:
         client.close()
@@ -278,3 +305,119 @@ def test_host_eof_stops_supervisor_even_when_host_does_not_drain_stdout(client: 
     assert client.process.wait(timeout=5) == 0
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+def test_unanswered_call_times_out_while_other_requests_succeed(tmp_path: Path) -> None:
+    pipe = PipeClient(tmp_path, request_timeout=0.5, idle_seconds=0.15)
+    try:
+        pipe.initialize()
+        pipe.send({"id": 2, "method": "tools/call", "params": {"name": "hang"}})
+        pipe.send({"method": "notifications/cancelled", "params": {"requestId": 2}})
+        time.sleep(0.25)
+        assert pipe.request(3, "ping")["result"]["generation"] == 1
+        failure = pipe.receive(2)["error"]
+        assert "timed out" in failure["message"]
+        assert "unknown" in failure["message"]
+        assert pipe.recovered()["generation"] == 2
+        assert Path(str(pipe.state) + ".writes").read_text(encoding="utf-8") == "call\n"
+    finally:
+        pipe.close()
+
+
+def test_unused_host_and_idle_initialized_host_release_child(tmp_path: Path) -> None:
+    pipe = PipeClient(tmp_path, idle_seconds=0.2)
+    try:
+        pipe.send({"method": 42, "id": "ready"})
+        assert pipe.receive("ready")["error"]["code"] == -32600
+        assert not pipe.state.exists()
+        pipe.initialize()
+        pid = pipe.recovered()["pid"]
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        assert pipe.state.read_text() == "1"
+        assert pipe.recovered(200)["generation"] == 2
+    finally:
+        pipe.close()
+
+
+def test_stopped_child_recovers_without_host_eof(tmp_path: Path) -> None:
+    pipe = PipeClient(tmp_path, request_timeout=0.4)
+    try:
+        pipe.initialize()
+        pid = pipe.recovered()["pid"]
+        os.kill(pid, signal.SIGSTOP)
+        assert "timed out" in pipe.request(2, "tools/list")["error"]["message"]
+        assert pipe.recovered(200)["pid"] != pid
+    finally:
+        pipe.close()
+
+
+def test_cancel_before_replay_never_dispatches_the_call(tmp_path: Path) -> None:
+    pipe = PipeClient(tmp_path, "replay_hang")
+    try:
+        pipe.initialize()
+        assert "error" in pipe.request(2, "crash")
+        pipe.send({"id": 3, "method": "tools/call", "params": {"name": "hang"}})
+        pipe.send({"method": "notifications/cancelled", "params": {"requestId": 3}})
+        assert pipe.receive(3)["error"]["code"] == -32800
+        assert Path(str(pipe.state) + ".writes").read_text(encoding="utf-8") == "write\n"
+    finally:
+        pipe.close()
+
+
+def test_idle_waits_for_outstanding_server_request_until_response_deadline(tmp_path: Path) -> None:
+    pipe = PipeClient(tmp_path, request_timeout=0.6, idle_seconds=0.1)
+    try:
+        pipe.initialize()
+        assert "result" in pipe.request(2, "prompt")
+        assert pipe.messages.pop()["method"] == "roots/list"
+        time.sleep(0.25)
+        assert pipe.request(3, "ping")["result"]["generation"] == 1
+        deadline = time.monotonic() + 5
+        while "server request timed out" not in pipe.log.read_text():
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        assert pipe.recovered()["generation"] == 2
+    finally:
+        pipe.close()
+
+
+def test_notifications_cannot_fill_the_restart_queue_on_an_unused_pipe(tmp_path: Path) -> None:
+    pipe = PipeClient(tmp_path)
+    try:
+        notice = {"method": "notifications/progress", "params": {"message": ""}}
+        empty_size = len(json.dumps({"jsonrpc": "2.0", **notice}))
+        notice["params"] = {"message": "x" * (65536 - empty_size)}
+        for _ in range(128):
+            pipe.send(notice)
+        assert not pipe.state.exists()
+        pipe.initialize()
+        assert pipe.recovered()["generation"] == 1
+    finally:
+        pipe.close()
+
+
+def test_late_host_reply_never_reaches_a_replacement_child(client: PipeClient) -> None:
+    assert "result" in client.request(2, "prompt")
+    old = client.messages.pop()["id"]
+    assert "error" in client.request(3, "crash")
+    assert "result" in client.request(4, "prompt")
+    new = client.messages.pop()["id"]
+    client.send({"id": old, "result": "stale"})
+    client.send({"id": new, "result": "fresh"})
+    assert client.request(5, "replies")["result"] == [["roots", "fresh"]]
+
+
+def test_server_cancellation_uses_id_visible_to_host(client: PipeClient) -> None:
+    assert "result" in client.request(2, "prompt")
+    request_id = client.messages.pop()["id"]
+    assert "result" in client.request(3, "cancel-prompt")
+    assert client.messages.pop()["params"] == {"requestId": request_id, "reason": "gone"}
+    client.send({"id": request_id, "result": "late"})
+    assert client.request(4, "replies")["result"] == []

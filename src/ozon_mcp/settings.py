@@ -12,10 +12,20 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from ozon_mcp.session.proxy import validate_proxy_url
 
 
-class OzonSettings(BaseSettings):
-    """Session, transport and feature flags, read from ``OZON_*`` env vars."""
+class SupervisorSettings(BaseSettings):
+    """Settings used before the application process starts."""
 
     model_config = SettingsConfigDict(env_prefix="OZON_", extra="ignore")
+
+    supervisor_request_timeout: float = Field(default=120.0, gt=0, allow_inf_nan=False)
+    """Maximum seconds a supervised MCP request may remain unanswered."""
+
+    idle_seconds: int = 600
+    """Seconds before the supervisor retires an idle stdio child."""
+
+
+class OzonSettings(SupervisorSettings):
+    """Session, transport and feature flags, read from ``OZON_*`` env vars."""
 
     profile_dir: Path = Path("/data/profile")
     """Persistent Chromium profile holding the session, including OzonID state
@@ -95,9 +105,6 @@ class OzonSettings(BaseSettings):
 
     shutdown_timeout: float = Field(default=5.0, gt=0)
     """Seconds to wait for the session thread to close. A timeout does not delete profile locks."""
-
-    idle_seconds: int = 600
-    """Close the idle browser after this long; HTTP session stays alive."""
 
     transport: Literal["stdio", "http", "sse"] = "stdio"
     """How clients reach the server.

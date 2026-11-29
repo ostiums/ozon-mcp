@@ -27,13 +27,14 @@ import stat
 import threading
 import time
 from contextlib import suppress
+from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 from typing import Any, Final, Self
 from urllib.parse import quote, urljoin, urlsplit
 
 from curl_cffi import CurlOpt, requests as curl_requests
 from playwright.async_api import Page as AsyncPage
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
 from ozon_mcp.constants import (
     ACTION_URL,
@@ -89,6 +90,51 @@ _SERVER_ERROR: Final = 500
 # is what tells the two steps apart.
 _OTP_FRAME: Final = "otp-lite"
 _AUTH_FRAME_PATHS: Final = frozenset({"/ozonid-lite", "/otp-lite"})
+
+
+_STOREFRONT_COOKIE_DOMAINS: Final = {"www.ozon.ru", ".www.ozon.ru", ".ozon.ru"}
+_ACTION_COOKIE_PATH: Final = urlsplit(ACTION_URL).path
+_API_COOKIE_PATHS: Final = tuple(urlsplit(url).path for url in (COMPOSER_URL, ENTRYPOINT_URL, WIDGET_URL, ACTION_URL))
+
+
+def _top_level_partition(cookie: dict[str, Any]) -> bool:
+    """A top-level navigation has an Ozon site key and no cross-site ancestor."""
+    return not cookie.get("partitionKey") or (
+        cookie.get("_crHasCrossSiteAncestor") is False and str(cookie["partitionKey"]) == "https://ozon.ru"
+    )
+
+
+def _api_cookie(cookie: dict[str, Any]) -> bool:
+    if cookie["domain"].lower() not in _STOREFRONT_COOKIE_DOMAINS or cookie.get("partitionKey"):
+        return False
+    path = str(cookie["path"])
+    # The concrete action endpoint is only known after bootstrap. Retain its
+    # subtree with the original path so libcurl can select the applicable leaves.
+    prefix = path if path.endswith("/") else path + "/"
+    return path.startswith(_ACTION_COOKIE_PATH) or any(p == path or p.startswith(prefix) for p in _API_COOKIE_PATHS)
+
+
+def _http_cookie(cookie: dict[str, Any]) -> Cookie:
+    domain = cookie["domain"]
+    expires = cookie["expires"]
+    return Cookie(
+        version=0,
+        name=cookie["name"],
+        value=cookie["value"],
+        port=None,
+        port_specified=False,
+        domain=domain,
+        domain_specified=domain.startswith("."),
+        domain_initial_dot=domain.startswith("."),
+        path=cookie["path"],
+        path_specified=True,
+        secure=cookie["secure"],
+        expires=int(expires) if expires > 0 else None,
+        discard=expires <= 0,
+        comment=None,
+        comment_url=None,
+        rest={"HttpOnly": ""} if cookie["httpOnly"] else {},
+    )
 
 
 def _is_auth_frame(url: str) -> bool:
@@ -356,7 +402,7 @@ def _response_redirect_detail(response: Any, status: int, url: str) -> str:
     return _redirect_detail(location, url)
 
 
-class OzonSession:
+class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser operations
     """Persistent-profile browser plus a curl_cffi transport (thread-safe)."""
 
     def __init__(self, profile_dir: Path | None = None) -> None:
@@ -372,7 +418,7 @@ class OzonSession:
         self._page: Any = None
         self._http: Any = None
         self._headers: dict[str, str] = {}
-        self._synced: dict[str, str] = {}
+        self._synced: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._logging_in = False
         self._last_used = 0.0
 
@@ -497,8 +543,14 @@ class OzonSession:
             logger.info("no session to seed at %s; interactive login required", self._seed_state)
             return
         cookies = [c for c in saved.get("cookies") or [] if c.get("name") and c.get("domain")]
-        by_name = {c["name"]: c.get("value") for c in cookies}
-        if by_name.get("__Secure-user-id") == _GUEST_USER_ID:
+        if any(
+            c["name"] == "__Secure-user-id"
+            and c.get("value") == _GUEST_USER_ID
+            and c["domain"].lower() in _STOREFRONT_COOKIE_DOMAINS
+            and c.get("path", "/") == "/"
+            and _top_level_partition(c)
+            for c in cookies
+        ):
             logger.warning("seed session at %s is anonymous; interactive login required", self._seed_state)
             return
         if cookies:
@@ -565,11 +617,13 @@ class OzonSession:
             " {headers: {accept: 'application/json'}, credentials: 'include'}); }"
         )
         self._page.wait_for_timeout(500)
+        cookies = [c for c in self._context.cookies() if _api_cookie(c)]
+        jar = CookieJar()
+        for cookie in cookies:
+            jar.set_cookie(_http_cookie(cookie))
+        self._http = curl_requests.Session(cookies=jar, **self._http_client_kwargs())
         self._headers = {k: v for k, v in captured.items() if k.lower() in HARVEST_HEADERS}
-        self._http = curl_requests.Session(**self._http_client_kwargs())
-        for cookie in self._context.cookies():
-            self._http.cookies.set(cookie["name"], cookie["value"], domain=".ozon.ru")
-        self._synced = {c["name"]: c["value"] for c in self._context.cookies() if c["name"] in _SESSION_COOKIES}
+        self._synced = {(c["name"], c["domain"], c["path"]): c for c in cookies if c["name"] in _SESSION_COOKIES}
         self._last_used = time.time()
 
     def _http_client_kwargs(self) -> dict[str, Any]:
@@ -600,11 +654,16 @@ class OzonSession:
 
     def _browser_is_signed_in(self) -> bool:
         """Whether the profile still holds a session, judged by its own cookie."""
+        return self._cookie_user() is not None
+
+    def _cookie_user(self) -> str | None:
         try:
-            user = next((c for c in self._context.cookies() if c["name"] == "__Secure-user-id"), None)
-        except Exception:
-            return False
-        return bool(user and user.get("value") not in {"", _GUEST_USER_ID})
+            cookies = self._context.cookies(HOME_URL)
+        except PlaywrightError:
+            raise OzonError("The browser could not read the sign-in cookie. Sign-in is unknown.") from None
+        cookie = next((c for c in cookies if c["name"] == "__Secure-user-id" and _top_level_partition(c)), None)
+        value = (cookie or {}).get("value")
+        return str(value) if value and value != _GUEST_USER_ID else None
 
     def _ensure_http(self) -> None:
         # The browser is deliberately kept alive: it owns the profile, so closing
@@ -625,23 +684,42 @@ class OzonSession:
                 return  # Browser owns token rotation; never inject cookies.
             if self._context is None or self._http is None:
                 return
-            jar = {c.name: c.value for c in self._http.cookies.jar}
+            jar = {(c.name, c.domain, c.path): c for c in self._http.cookies.jar if c.name in _SESSION_COOKIES}
             # Visiting the checkout login flow downgrades the session to a guest
             # one. Persisting that would overwrite a working login with an
             # anonymous token and silently lock the account out.
-            if jar.get("__Secure-user-id") == _GUEST_USER_ID:
+            if any(
+                c.name == "__Secure-user-id"
+                and c.value == _GUEST_USER_ID
+                and c.domain.lower() in _STOREFRONT_COOKIE_DOMAINS
+                and c.path == "/"
+                for c in jar.values()
+            ):
                 logger.warning("session went anonymous upstream; refusing to persist it")
                 return
-            rotated = [
-                {"name": name, "value": value, "domain": ".ozon.ru", "path": "/"}
-                for name, value in jar.items()
-                if name in _SESSION_COOKIES and self._synced.get(name) != value
-            ]
+            rotated: list[dict[str, Any]] = []
+            for key, c in jar.items():
+                previous = self._synced.get(key, {})
+                previous_expiry = previous.get("expires", -1)
+                expires = c.expires
+                if expires is None:
+                    expires = -1 if c.discard else previous_expiry
+                if previous.get("value") == c.value and int(previous_expiry) == int(expires):
+                    continue
+                cookie = {**previous, "name": c.name, "value": c.value, "domain": c.domain, "path": c.path}
+                cookie["secure"] = previous.get("secure", False) or c.secure
+                cookie["httpOnly"] = (
+                    previous.get("httpOnly", False)
+                    or c.has_nonstandard_attr("HttpOnly")
+                    or c.get_nonstandard_attr("http_only") == "True"
+                )
+                cookie["expires"] = expires
+                rotated.append(cookie)
             if not rotated:
                 return
             try:
                 self._context.add_cookies(rotated)
-                self._synced.update({c["name"]: str(c["value"]) for c in rotated})
+                self._synced.update({(c["name"], c["domain"], c["path"]): c for c in rotated})
                 logger.info("synced %d rotated cookie(s) into the profile", len(rotated))
             except Exception:
                 logger.debug("cookie sync error", exc_info=True)
@@ -1144,13 +1222,19 @@ class OzonSession:
             self._logging_in = not signed_in
             return signed_in
 
+    def probe_public_browser(self) -> None:
+        """Check the owned renderer with a constant expression, without reading the site."""
+        if get_settings().storefront != "public":
+            raise OzonError("Only public mode supports a local browser probe.")
+        with self._lock:
+            self._ensure_browser()
+            self._page.wait_for_function("() => true", polling=50, timeout=2000).dispose()
+
     def signed_in_user(self) -> str | None:
         """The account id the profile currently holds, if any."""
         with self._lock:
             self._ensure_browser()
-            cookie = next((c for c in self._context.cookies() if c["name"] == "__Secure-user-id"), None)
-            value = (cookie or {}).get("value")
-            return str(value) if value and value != _GUEST_USER_ID else None
+            return self._cookie_user()
 
     def has_backup(self) -> bool:
         return (self._backup / "Default").exists()

@@ -21,6 +21,20 @@ _ANTIBOT: Final = re.compile(
 )
 
 
+# Only return Chromium's first-line error token. Browser messages can contain
+# full URLs, page content and account details in their arguments and call log.
+_CHROMIUM_NETWORK_CODE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:Page\.goto: )?net::(ERR_(?:PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|"
+    r"SOCKS_CONNECTION_FAILED|CONNECTION_REFUSED|CONNECTION_RESET|CONNECTION_CLOSED|"
+    r"CONNECTION_TIMED_OUT|NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|TIMED_OUT))(?=\s|$)"
+)
+
+
+def chromium_network_code(error: BaseException) -> str | None:
+    match = _CHROMIUM_NETWORK_CODE.match(str(error))
+    return str(match.group(1)) if match else None
+
+
 class PageHealth(StrEnum):
     """Why a page is not a normal storefront, if it is not."""
 

@@ -16,6 +16,8 @@ class ErrorCode(StrEnum):
     OZON = "ozon_error"
     """Something Ozon refused that has no more specific code."""
 
+    PROFILE_OWNER_TIMEOUT = "profile_owner_timeout"
+
     UPSTREAM = "upstream_unavailable"
     """Ozon did not answer with a readable page. Retrying may help."""
 
@@ -50,6 +52,13 @@ class OzonError(RuntimeError):
 
     def __init__(self, message: str) -> None:
         super().__init__(f"[{self.code}] {message}")
+
+
+class ProfileOwnerTimeoutError(OzonError):
+    code = ErrorCode.PROFILE_OWNER_TIMEOUT
+
+    def __init__(self) -> None:
+        super().__init__("Local profile owner did not assign a tab before the deadline. Check the owner and retry.")
 
 
 class UpstreamError(OzonError):

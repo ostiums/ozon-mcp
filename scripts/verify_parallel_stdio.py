@@ -10,6 +10,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+_REQUEST_TIMEOUT = 120.0
+_CLOSE_TIMEOUT = 20.0
+
 
 class Client:
     def __init__(self, launcher: str, name: str, log_dir: Path) -> None:
@@ -49,21 +52,22 @@ class Client:
         self.process.stdin.write((json.dumps(message) + "\n").encode())
 
     async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        self.sequence += 1
-        self.send({"jsonrpc": "2.0", "id": self.sequence, "method": method, "params": params})
-        if self.process is None or self.process.stdout is None or self.process.stdin is None:
-            raise RuntimeError("Client is not started")
-        await self.process.stdin.drain()
-        while True:
-            line = await asyncio.wait_for(self.process.stdout.readline(), timeout=120)
-            if not line:
-                raise RuntimeError(f"{self.name} exited; see {self.log_path}")
-            response = json.loads(line)
-            if response.get("id") != self.sequence:
-                continue
-            if "error" in response:
-                raise RuntimeError(str(response["error"]))
-            return response["result"]
+        async with asyncio.timeout(_REQUEST_TIMEOUT):
+            self.sequence += 1
+            self.send({"jsonrpc": "2.0", "id": self.sequence, "method": method, "params": params})
+            if self.process is None or self.process.stdout is None or self.process.stdin is None:
+                raise RuntimeError("Client is not started")
+            await self.process.stdin.drain()
+            while True:
+                line = await self.process.stdout.readline()
+                if not line:
+                    raise RuntimeError(f"{self.name} exited; see {self.log_path}")
+                response = json.loads(line)
+                if response.get("id") != self.sequence:
+                    continue
+                if "error" in response:
+                    raise RuntimeError(str(response["error"]))
+                return response["result"]
 
     async def call(self, name: str, **arguments: Any) -> dict[str, Any]:
         result = await self.request("tools/call", {"name": name, "arguments": arguments})
@@ -91,14 +95,16 @@ class Client:
             self.process.kill()
             await self.process.wait()
 
-    async def close(self) -> None:
+    async def close(self, *, kill_on_timeout: bool = True) -> None:
         if self.process is None or self.process.returncode is not None:
             return
         if self.process.stdin is not None:
             self.process.stdin.close()
         try:
-            await asyncio.wait_for(self.process.wait(), timeout=20)
+            await asyncio.wait_for(self.process.wait(), timeout=_CLOSE_TIMEOUT)
         except TimeoutError:
+            if not kill_on_timeout:
+                raise RuntimeError("Verification launcher did not exit after stdin closed") from None
             await self.kill()
 
 

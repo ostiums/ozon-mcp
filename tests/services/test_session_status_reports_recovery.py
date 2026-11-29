@@ -4,12 +4,17 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from playwright.sync_api import sync_playwright
+
+from ozon_mcp.constants import HOME_URL
 from ozon_mcp.parsing.visible_cards import PUBLIC_TILE_STAGES
 from ozon_mcp.services.session import session_status
 from ozon_mcp.session.transport import OzonSession
 from ozon_mcp.settings import get_settings
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     import pytest
 
 
@@ -67,7 +72,8 @@ class _Cookies:
     def __init__(self, page: _OpenPage) -> None:
         self.pages = [page]
 
-    def cookies(self) -> list[dict[str, str]]:
+    def cookies(self, url: str) -> list[dict[str, str]]:
+        assert url == HOME_URL
         return [{"name": "__Secure-user-id", "value": "42"}]
 
 
@@ -140,3 +146,39 @@ def test_signed_out_without_a_backup_asks_for_a_login(monkeypatch: pytest.Monkey
     status = session_status()
     assert status.detail is not None
     assert "start_login" in status.detail
+
+
+def test_sign_in_cookie_is_scoped_to_the_storefront(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    session = OzonSession(profile_dir=tmp_path / "profile")
+    session._backup = tmp_path / "backup"
+    monkeypatch.setattr("ozon_mcp.services.session.get_session", lambda: session)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        context = browser.new_context(offline=True, service_workers="block")
+        requests: list[str] = []
+        context.on("request", lambda request: requests.append(request.url))
+        session._context = context
+        session._page = context.new_page()
+        context.add_cookies([{"url": "https://unrelated.invalid/", "name": "__Secure-user-id", "value": "999999"}])
+        context.add_cookies([
+            {
+                "name": "__Secure-user-id",
+                "value": "partitioned-value",
+                "domain": ".ozon.ru",
+                "path": "/",
+                "secure": True,
+                "sameSite": "None",
+                "partitionKey": "https://unrelated.invalid",
+            }
+        ])
+        assert any(c.get("partitionKey") == "https://unrelated.invalid" for c in context.cookies(HOME_URL))
+        for value, expected in [(None, None), ("0", None), ("123456", "123456")]:
+            if value is not None:
+                context.add_cookies([{"url": HOME_URL, "name": "__Secure-user-id", "value": value}])
+            status = session_status()
+            assert status.user_id == expected
+            assert status.signed_in is (expected is not None)
+            assert session._browser_is_signed_in() is status.signed_in
+        assert session._page.url == "about:blank"
+        assert not requests
+        browser.close()

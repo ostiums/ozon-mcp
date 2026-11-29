@@ -113,6 +113,7 @@ login — makes the others wait.
 
 | Tool | |
 |---|---|
+| `runtime_health` | Public browser/display responsiveness, configured proxy TCP reachability and installed Git revision |
 | `session_status` | Whether the session acts as the account, and which gates are open |
 | `start_login` / `submit_login_code` | Restore a dead session with a one-time code |
 | `get_finances` | Ozon Card balance and total points |
@@ -264,7 +265,8 @@ different answers.
 | `OZON_PUBLIC_READ_TIMEOUT` | `20` | Shared seconds for one public read: navigation, tile readiness, and the snapshot. Keep it shorter than the MCP client deadline |
 | `OZON_PUBLIC_DIAGNOSTICS` | off | `1` adds `owned_search` to `session_status()`. The probe does not launch or navigate. `session_status()` takes no new arguments |
 | `OZON_SHUTDOWN_TIMEOUT` | `5` | Seconds to wait for session close. A timeout does not delete profile locks |
-| `OZON_IDLE_SECONDS` | `600` | Close the idle browser; the HTTP session stays |
+| `OZON_SUPERVISOR_REQUEST_TIMEOUT` | `120` | Maximum seconds a dispatched request can go unanswered under the stdio supervisor. Increase for intentionally long operations. |
+| `OZON_IDLE_SECONDS` | `600` | Release an idle supervised stdio child. The host pipe stays open and the next request starts a child. |
 | `OZON_TRANSPORT` | `stdio` | `stdio` (client spawns the process), `http` (streamable HTTP at `/mcp`) or `sse` (deprecated, `/sse`) |
 | `OZON_HOST` / `OZON_PORT` | `127.0.0.1` / `8084` | Bind for the HTTP transports; the same port serves `/metrics` |
 | `OZON_AUTH_TOKEN` | unset | Required for HTTP/SSE: at least 32 printable non-space characters; send as `Authorization: Bearer <token>` |
@@ -277,14 +279,16 @@ Search uses the composer JSON API. A 3xx response is reported and not followed; 
 
 With `OZON_DISPLAY=private`, clients that share a profile also share the owner's screen. The screen closes when the owner exits. In inherited mode, an unreachable display produces a launch error. The owner saves the latest startup error for each profile in a mode-0600 `.log` file beside its `.sock` file in `/tmp/ozon-mcp-$(id -u)/`.
 
+See the [reliability review and deployment checklist](docs/reliability-review.md) for failure diagnostics and the install procedure.
+
 ## Running
 
 ### Stdio hosts without reconnection
 
 Use `ozon-mcp-supervised` or `python -m ozon_mcp.stdio_supervisor` with
 `OZON_TRANSPORT=stdio`. The supervisor keeps the host's pipes open when the
-Python server exits. It restarts the child and repeats the successful MCP
-initialization before forwarding new requests. Interrupted requests receive
+Python server exits or a request times out. The next request starts a child.
+The supervisor restores MCP initialization before forwarding it. Interrupted requests receive
 JSON-RPC error `-32001`. Tool calls are never replayed, because a write may
 have completed before its reply was lost.
 
@@ -306,13 +310,13 @@ To check a deployed public launcher with CART=1, WRITES=0, and ORDERS=0,
 run from this checkout:
 
 ```bash
-python -m scripts.verify_resilient_stdio /path/to/venv/bin/ozon-mcp
+python -m scripts.verify_resilient_stdio --check-only /path/to/supervised-launcher
 ```
 
-The check reads session status, kills only its own MCP child, and verifies
-tools and status through the same supervisor pipe. It leaves the shared
-browser owner running and performs no account writes. The isolated fault
-matrix is `uv run pytest tests/server/test_stdio_browser_crashes.py --no-cov`.
+The check lists tools, probes local dependencies and reports session permission flags.
+It can start the configured public browser. It sends no storefront requests.
+Exercise process crashes on disposable profiles with
+`uv run pytest tests/server/test_stdio_browser_crashes.py --no-cov`.
 
 ```bash
 docker build -t ozon-mcp .

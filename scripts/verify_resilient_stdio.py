@@ -1,4 +1,4 @@
-"""Check an installed launcher's recovery using only tools/list and session_status."""
+"""Check an installed launcher's public runtime or exercise supervised child recovery."""
 
 from __future__ import annotations
 
@@ -7,10 +7,12 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import signal
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from scripts.verify_parallel_stdio import Client
 
@@ -26,21 +28,73 @@ def _child_pid(supervisor_pid: int) -> int | None:
     return child
 
 
-async def _replacement(supervisor_pid: int, previous: int) -> int:
+async def _wait_for_reap(supervisor_pid: int, child: int) -> None:
+    children = Path(f"/proc/{supervisor_pid}/task/{supervisor_pid}/children")
     async with asyncio.timeout(20):
         while True:
-            try:
-                current = _child_pid(supervisor_pid)
-            except FileNotFoundError:
-                current = None
-            if current is not None and current != previous:
-                return current
+            pids = await asyncio.to_thread(children.read_text, encoding="utf-8")
+            if str(child) not in pids.split():
+                return
             await asyncio.sleep(0.05)
 
 
-async def verify(launcher: str) -> None:
+def _validated_health(health: dict[str, Any]) -> dict[str, Any]:
+    if health.get("storefront") != "public":
+        raise RuntimeError("Check-only verification requires public mode")
+    if health.get("display_mode") not in {"private", "inherited"}:
+        raise RuntimeError("Unexpected configured display mode")
+    if health.get("browser_display") != "ready":
+        reason = health.get("browser_error")
+        safe = {"browser_launch_failed", "browser_probe_failed", "browser_probe_timeout", "profile_owner_timeout"}
+        raise RuntimeError("Public browser/display probe failed: " + (reason if reason in safe else "unavailable"))
+    if health.get("proxy_tcp") not in {"reachable", "not_configured"}:
+        raise RuntimeError("Configured proxy TCP listener is unreachable or timed out")
+    if health.get("upstream") != "not_tested":
+        raise RuntimeError("Unexpected upstream probe result")
+    version, commit = health.get("package_version"), health.get("git_commit")
+    if version is not None and not (isinstance(version, str) and re.fullmatch(r"[0-9][0-9a-zA-Z.!+_-]{0,95}", version)):
+        raise RuntimeError("Unexpected installed package version")
+    if commit is not None and not (isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit)):
+        raise RuntimeError("Unexpected installed Git revision")
+    keys = ("display_mode", "browser_display", "proxy_tcp", "upstream", "package_version", "git_commit")
+    return {name: health.get(name) for name in keys}
+
+
+async def _check_only(client: Client) -> dict[str, Any]:
+    try:
+        await client.start()  # Includes tools/list.
+        health = await client.call("runtime_health")
+    except (RuntimeError, ValueError, KeyError, OSError, TimeoutError):
+        raise RuntimeError("Launcher initialization or runtime_health failed. Check the installed revision.") from None
+    local = _validated_health(health)
+    try:
+        status = await client.call("session_status")
+    except (RuntimeError, ValueError, KeyError, OSError, TimeoutError):
+        raise RuntimeError("session_status failed. Sign-in is unknown.") from None
+    if (
+        status.get("cart_enabled") is not True
+        or status.get("writes_enabled") is not False
+        or status.get("orders_enabled") is not False
+    ):
+        raise RuntimeError("Expected CART=1 WRITES=0 ORDERS=0")
+    if not isinstance(status.get("signed_in"), bool):
+        raise TypeError("session_status did not report the sign-in cookie")
+    fields = {name: status[name] for name in ("signed_in", "cart_enabled", "writes_enabled", "orders_enabled")}
+    return {"result": "PASS", **local, **fields}
+
+
+async def verify(launcher: str, *, check_only: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="ozon-resilience-check-") as directory:
         client = Client(launcher, "installed", Path(directory))
+        if check_only:
+            try:
+                report = await _check_only(client)
+            finally:
+                await client.close(kill_on_timeout=False)
+            if client.process is None or client.process.returncode != 0:
+                raise RuntimeError("Verification launcher exited unsuccessfully")
+            sys.stdout.write(json.dumps(report) + "\n")
+            return
         try:
             await client.start()
             before = await client.call("session_status")
@@ -55,8 +109,11 @@ async def verify(launcher: str) -> None:
                 signal.pidfd_send_signal(descriptor, signal.SIGKILL)
             finally:
                 os.close(descriptor)
-            replacement = await _replacement(supervisor_pid, child)
+            await _wait_for_reap(supervisor_pid, child)
             listed = await client.request("tools/list", {})
+            replacement = _child_pid(supervisor_pid)
+            if replacement is None or replacement == child:
+                raise RuntimeError("Request did not start a replacement MCP child")
             after = await client.call("session_status")
             for name in ("signed_in", "cart_enabled", "writes_enabled", "orders_enabled"):
                 if after[name] != before[name]:
@@ -86,8 +143,9 @@ async def verify(launcher: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("launcher")
+    parser.add_argument("--check-only", action="store_true", help="Check local public runtime without fault injection")
     args = parser.parse_args()
-    asyncio.run(verify(args.launcher))
+    asyncio.run(verify(args.launcher, check_only=args.check_only))
 
 
 if __name__ == "__main__":

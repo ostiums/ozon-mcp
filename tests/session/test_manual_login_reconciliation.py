@@ -14,7 +14,7 @@ def _signed(value: str, frames: list[object]) -> _Session:
     session = _Session(_Http(_Response(200, PAGE)))
     session._logging_in = True
     session._page = SimpleNamespace(frames=frames, title=lambda: "Ozon")
-    session._context = SimpleNamespace(cookies=lambda: [{"name": "__Secure-user-id", "value": value}])
+    session._context = SimpleNamespace(cookies=lambda _url: [{"name": "__Secure-user-id", "value": value}])
     return session
 
 

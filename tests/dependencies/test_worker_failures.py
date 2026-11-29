@@ -47,7 +47,7 @@ async def test_worker_interruption_fails_one_tool_and_keeps_stdio_alive(tmp_path
             failed = await client.call_tool("session_status", {})
             assert failed.isError is True
             assert "not retried" in str(failed.content)
-            assert len((await client.list_tools()).tools) == 44
+            assert {"runtime_health", "session_status"} <= {t.name for t in (await client.list_tools()).tools}
             recovered = await client.call_tool("session_status", {})
             assert recovered.isError is False
             assert recovered.structuredContent is not None

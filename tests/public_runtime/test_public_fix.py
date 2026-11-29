@@ -406,7 +406,7 @@ class Budget(unittest.IsolatedAsyncioTestCase):
         assert "HX" not in str(e.value)
 
     async def test_hanging_evaluate_is_hard_bounded(self) -> None:
-        page = SimpleNamespace(bring_to_front=AsyncMock(), goto=AsyncMock())
+        page = SimpleNamespace(bring_to_front=AsyncMock(), goto=AsyncMock(return_value=None))
 
         async def hang(script: Any) -> None:
             await asyncio.Event().wait()

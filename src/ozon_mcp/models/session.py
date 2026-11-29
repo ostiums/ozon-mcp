@@ -1,6 +1,7 @@
 """Session and login DTOs."""
 
 from collections.abc import Callable
+from typing import Literal
 
 from pydantic import model_serializer
 
@@ -40,6 +41,23 @@ class SessionStatus(OzonModel):
         if data.get("owned_search") is None:
             data.pop("owned_search")
         return data
+
+
+type BrowserDisplay = Literal["ready", "not_probed", "unavailable", "timeout"]
+type ProxyTCP = Literal["reachable", "not_configured", "unreachable", "timeout"]
+
+
+class RuntimeHealth(OzonModel):
+    """Local dependency observations. Only the public mode probes its owned browser tab."""
+
+    storefront: Literal["composer", "public"]
+    display_mode: Literal["private", "inherited"]
+    browser_display: BrowserDisplay
+    browser_error: str | None = None
+    proxy_tcp: ProxyTCP
+    upstream: Literal["not_tested"] = "not_tested"
+    package_version: str | None
+    git_commit: str | None
 
 
 class LoginStep(OzonModel):
