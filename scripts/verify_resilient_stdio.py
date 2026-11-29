@@ -60,7 +60,7 @@ def _validated_health(health: dict[str, Any]) -> dict[str, Any]:
     return {name: health.get(name) for name in keys}
 
 
-async def _check_only(client: Client) -> None:
+async def _check_only(client: Client) -> dict[str, Any]:
     try:
         await client.start()  # Includes tools/list.
         health = await client.call("runtime_health")
@@ -80,16 +80,22 @@ async def _check_only(client: Client) -> None:
     if not isinstance(status.get("signed_in"), bool):
         raise TypeError("session_status did not report the sign-in cookie")
     fields = {name: status[name] for name in ("signed_in", "cart_enabled", "writes_enabled", "orders_enabled")}
-    sys.stdout.write(json.dumps({"result": "PASS", **local, **fields}) + "\n")
+    return {"result": "PASS", **local, **fields}
 
 
 async def verify(launcher: str, *, check_only: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="ozon-resilience-check-") as directory:
         client = Client(launcher, "installed", Path(directory))
+        if check_only:
+            try:
+                report = await _check_only(client)
+            finally:
+                await client.close(kill_on_timeout=False)
+            if client.process is None or client.process.returncode != 0:
+                raise RuntimeError("Verification launcher exited unsuccessfully")
+            sys.stdout.write(json.dumps(report) + "\n")
+            return
         try:
-            if check_only:
-                await _check_only(client)
-                return
             await client.start()
             before = await client.call("session_status")
             if client.process is None:
@@ -131,7 +137,7 @@ async def verify(launcher: str, *, check_only: bool = False) -> None:
                 + "\n"
             )
         finally:
-            await client.close(kill_on_timeout=not check_only)
+            await client.close()
 
 
 def main() -> None:

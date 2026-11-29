@@ -92,3 +92,62 @@ async def test_check_only_sanitizes_mcp_errors(verifier: ModuleType) -> None:
     with pytest.raises(RuntimeError, match="Sign-in is unknown") as escaped:
         await verifier._check_only(client)
     assert "secret" not in str(escaped.value)
+
+
+@pytest.mark.parametrize("wait_for", ["drain", "reply"])
+async def test_rpc_deadline_covers_drain_and_unrelated_notifications(
+    verifier: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wait_for: str
+) -> None:
+    protocol = importlib.import_module("scripts.verify_parallel_stdio")
+    monkeypatch.setattr(protocol, "_REQUEST_TIMEOUT", 0.09)
+    client = verifier.Client("fixture", "deadline", tmp_path)
+    if wait_for == "drain":
+        child = "import time; time.sleep(0.5)"
+        arguments = {"text": "x" * 1_000_000}
+    else:
+        child = """
+import sys, time
+sys.stdin.readline()
+for _ in range(25):
+    print('{"jsonrpc":"2.0","method":"notifications/message"}', flush=True)
+    time.sleep(0.015)
+print('{"id":1,"result":{}}', flush=True)
+"""
+        arguments = {}
+    client.process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", child, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
+    )
+    try:
+        with pytest.raises(TimeoutError):
+            await client.request("fixture", arguments)
+    finally:
+        await client.kill()
+
+
+@pytest.mark.parametrize("close_failure", ["timeout", "nonzero"])
+async def test_check_only_prints_success_only_after_clean_exit(
+    verifier: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    close_failure: str,
+    tmp_path: Path,
+) -> None:
+    protocol = importlib.import_module("scripts.verify_parallel_stdio")
+    monkeypatch.setattr(protocol, "_CLOSE_TIMEOUT", 0.1)
+    client = verifier.Client("fixture", "shutdown", tmp_path)
+    after_eof = "time.sleep(1)" if close_failure == "timeout" else "sys.exit(2)"
+    client.process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", f"import sys, time; sys.stdin.buffer.read(); {after_eof}", stdin=asyncio.subprocess.PIPE
+    )
+    monkeypatch.setattr(verifier, "Client", lambda *_args: client)
+    monkeypatch.setattr(verifier, "_check_only", AsyncMock(return_value={"result": "PASS"}))
+    try:
+        with pytest.raises(RuntimeError, match="launcher"):
+            await verifier.verify("fixture", check_only=True)
+        if close_failure == "timeout":
+            assert client.process.returncode is None
+        else:
+            assert client.process.returncode == 2
+        assert not capsys.readouterr().out
+    finally:
+        await client.kill()
