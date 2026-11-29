@@ -84,6 +84,6 @@ The supervisor records restarts, timeout reasons and child exit statuses in `OZO
 ## Remaining limits
 
 - Process recovery requires the supervised stdio launcher. Bare stdio and HTTP/SSE have per-operation budgets, but a wedged native worker or a kernel I/O stall can require service-manager intervention. A supervisor cannot recreate its own lost host pipe.
-- A live or suspended process could still have a functioning client. A second client cannot safely evict it on a join timeout. An uninterruptible OS process can outlast a signal. Preserve the evidence and coordinate with the process owner.
+- A live or suspended process could still have a functioning client. A second client cannot safely evict it on a join timeout. A watchdog cannot run while its own process is suspended. A simultaneous loss of the owner and a frozen driver, or an uninterruptible OS process, may still require operator cleanup. Verify ownership before taking action.
 - Proxy TCP reachability cannot establish DNS resolution at the proxy, authentication, TLS negotiation, egress availability, or Ozon authorization. An upstream 302, 403, rate limit, login requirement or changed page remains a possible failure. Restore the dependency or resolve the upstream condition before issuing another read. A write interrupted after dispatch requires checking its outcome.
 - The deployment log does not contain the original November child exit. Local fault tests establish behavior under controlled failures. They cannot reconstruct an unrecorded event or predict the site's availability.
