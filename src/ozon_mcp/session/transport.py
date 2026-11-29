@@ -27,6 +27,7 @@ import stat
 import threading
 import time
 from contextlib import suppress
+from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 from typing import Any, Final, Self
 from urllib.parse import quote, urljoin, urlsplit
@@ -89,6 +90,34 @@ _SERVER_ERROR: Final = 500
 # is what tells the two steps apart.
 _OTP_FRAME: Final = "otp-lite"
 _AUTH_FRAME_PATHS: Final = frozenset({"/ozonid-lite", "/otp-lite"})
+
+
+def _storefront_root(domain: str, path: str) -> bool:
+    """Legacy state and rotated HTTP cookies use Chromium's leading dot for domain cookies."""
+    return domain.lower() in {"www.ozon.ru", ".www.ozon.ru", ".ozon.ru"} and path == "/"
+
+
+def _http_cookie(cookie: dict[str, Any]) -> Cookie:
+    domain = cookie["domain"]
+    expires = cookie["expires"]
+    return Cookie(
+        version=0,
+        name=cookie["name"],
+        value=cookie["value"],
+        port=None,
+        port_specified=False,
+        domain=domain,
+        domain_specified=domain.startswith("."),
+        domain_initial_dot=domain.startswith("."),
+        path=cookie["path"],
+        path_specified=True,
+        secure=cookie["secure"],
+        expires=int(expires) if expires > 0 else None,
+        discard=expires <= 0,
+        comment=None,
+        comment_url=None,
+        rest={"HttpOnly": ""} if cookie["httpOnly"] else {},
+    )
 
 
 def _is_auth_frame(url: str) -> bool:
@@ -372,7 +401,7 @@ class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser ope
         self._page: Any = None
         self._http: Any = None
         self._headers: dict[str, str] = {}
-        self._synced: dict[str, str] = {}
+        self._synced: dict[tuple[str, str, str], str] = {}
         self._logging_in = False
         self._last_used = 0.0
 
@@ -497,8 +526,12 @@ class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser ope
             logger.info("no session to seed at %s; interactive login required", self._seed_state)
             return
         cookies = [c for c in saved.get("cookies") or [] if c.get("name") and c.get("domain")]
-        by_name = {c["name"]: c.get("value") for c in cookies}
-        if by_name.get("__Secure-user-id") == _GUEST_USER_ID:
+        if any(
+            c["name"] == "__Secure-user-id"
+            and c.get("value") == _GUEST_USER_ID
+            and _storefront_root(c["domain"], c.get("path", "/"))
+            for c in cookies
+        ):
             logger.warning("seed session at %s is anonymous; interactive login required", self._seed_state)
             return
         if cookies:
@@ -565,11 +598,15 @@ class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser ope
             " {headers: {accept: 'application/json'}, credentials: 'include'}); }"
         )
         self._page.wait_for_timeout(500)
+        cookies = self._context.cookies([COMPOSER_URL, ENTRYPOINT_URL, WIDGET_URL, ACTION_URL])
+        jar = CookieJar()
+        for cookie in cookies:
+            jar.set_cookie(_http_cookie(cookie))
+        self._http = curl_requests.Session(cookies=jar, **self._http_client_kwargs())
         self._headers = {k: v for k, v in captured.items() if k.lower() in HARVEST_HEADERS}
-        self._http = curl_requests.Session(**self._http_client_kwargs())
-        for cookie in self._context.cookies():
-            self._http.cookies.set(cookie["name"], cookie["value"], domain=".ozon.ru")
-        self._synced = {c["name"]: c["value"] for c in self._context.cookies() if c["name"] in _SESSION_COOKIES}
+        self._synced = {
+            (c["name"], c["domain"], c["path"]): c["value"] for c in cookies if c["name"] in _SESSION_COOKIES
+        }
         self._last_used = time.time()
 
     def _http_client_kwargs(self) -> dict[str, Any]:
@@ -604,7 +641,7 @@ class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser ope
 
     def _cookie_user(self) -> str | None:
         try:
-            cookies = self._context.cookies()
+            cookies = self._context.cookies(HOME_URL)
         except PlaywrightError:
             raise OzonError("The browser could not read the sign-in cookie. Sign-in is unknown.") from None
         cookie = next((c for c in cookies if c["name"] == "__Secure-user-id"), None)
@@ -630,23 +667,26 @@ class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser ope
                 return  # Browser owns token rotation; never inject cookies.
             if self._context is None or self._http is None:
                 return
-            jar = {c.name: c.value for c in self._http.cookies.jar}
+            jar = {(c.name, c.domain, c.path): c for c in self._http.cookies.jar if c.name in _SESSION_COOKIES}
             # Visiting the checkout login flow downgrades the session to a guest
             # one. Persisting that would overwrite a working login with an
             # anonymous token and silently lock the account out.
-            if jar.get("__Secure-user-id") == _GUEST_USER_ID:
+            if any(
+                c.name == "__Secure-user-id" and c.value == _GUEST_USER_ID and _storefront_root(c.domain, c.path)
+                for c in jar.values()
+            ):
                 logger.warning("session went anonymous upstream; refusing to persist it")
                 return
             rotated = [
-                {"name": name, "value": value, "domain": ".ozon.ru", "path": "/"}
-                for name, value in jar.items()
-                if name in _SESSION_COOKIES and self._synced.get(name) != value
+                {"name": c.name, "value": c.value, "domain": c.domain, "path": c.path, "secure": c.secure}
+                for key, c in jar.items()
+                if self._synced.get(key) != c.value
             ]
             if not rotated:
                 return
             try:
                 self._context.add_cookies(rotated)
-                self._synced.update({c["name"]: str(c["value"]) for c in rotated})
+                self._synced.update({(c["name"], c["domain"], c["path"]): c["value"] for c in rotated})
                 logger.info("synced %d rotated cookie(s) into the profile", len(rotated))
             except Exception:
                 logger.debug("cookie sync error", exc_info=True)
