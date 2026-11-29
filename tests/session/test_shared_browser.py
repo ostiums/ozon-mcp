@@ -432,3 +432,24 @@ def test_killed_owner_during_display_startup_reaps_server(monkeypatch: pytest.Mo
         time.sleep(0.02)
     assert not Path(f"/proc/{pid}").exists()
     assert not list(tmp_path.glob("*.Xauthority"))
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_private_display_startup_cause_reaches_client_and_log(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, installed: bool
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    if installed:
+        executable = tmp_path / "Xvfb"
+        executable.write_text(
+            "#!/bin/sh\n/usr/bin/head -c 131072 /dev/zero >&2\n"
+            "echo >&2\necho 'Fatal server error: no available display sockets token=private-value' >&2\nexit 1\n"
+        )
+        executable.chmod(0o700)
+    expected = "no available display sockets" if installed else "requires Xvfb on PATH"
+    with pytest.raises(OzonError, match=expected) as failure:
+        acquire_browser(tmp_path, {"display_mode": "private", "headless": False}, 10)
+    frame = _runtime_dir(tmp_path).with_suffix(".log").read_bytes()
+    assert len(frame) <= 4096
+    assert b"private-value" not in frame
+    assert json.loads(frame)["error"] == str(failure.value).removeprefix("[ozon_error] ")
