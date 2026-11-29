@@ -167,7 +167,6 @@ class Supervisor:
         self.selector.register(process.stdout.fileno(), selectors.EVENT_READ, "child")
         if self.initialize is not None:
             child.replay_id = f"ozon-supervisor-{uuid.uuid4().hex}"
-            child.deadline = time.monotonic() + self.handshake_timeout
             self._to_child({**self.initialize, "id": child.replay_id})
         else:
             self._release_queue()
@@ -253,13 +252,14 @@ class Supervisor:
                 return
             self.pending[key] = message
         if method == "notifications/initialized":
+            if self.initialized is not None:
+                return
             self.initialized = message
         child = self.child
         if child is None or child.replay_id is not None:
-            self._queue(message)
+            if "id" in message or (method == "notifications/initialized" and self.initialize is None):
+                self._queue(message)
         else:
-            if method == "initialize":
-                child.deadline = time.monotonic() + self.handshake_timeout
             self._to_child(message)
 
     def _cancel(self, message: Json) -> None:
@@ -357,16 +357,14 @@ class Supervisor:
         self.queued_bytes = 0
         while self.queued:
             message = self.queued.popleft()
-            if message.get("method") == "notifications/initialized" and self.initialize is not None:
-                continue
-            if message.get("method") == "initialize" and self.child is not None:
-                self.child.deadline = time.monotonic() + self.handshake_timeout
             self._to_child(message)
 
     def _to_child(self, message: Json) -> None:
         child = self.child
         if child is None or child.process.stdin is None:
             return
+        if message.get("method") == "initialize":
+            child.deadline = time.monotonic() + self.handshake_timeout
         if "method" in message and "id" in message and (child.replay_id is None or message["id"] != child.replay_id):
             child.deadlines[json.dumps(message["id"])] = time.monotonic() + self.request_timeout
         if not child.outgoing:

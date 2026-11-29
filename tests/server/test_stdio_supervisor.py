@@ -376,3 +376,18 @@ def test_idle_waits_for_outstanding_server_request_until_response_deadline(tmp_p
         assert pipe.recovered()["generation"] == 2
     finally:
         pipe.close()
+
+
+def test_notifications_cannot_fill_the_restart_queue_on_an_unused_pipe(tmp_path: Path) -> None:
+    pipe = PipeClient(tmp_path)
+    try:
+        notice = {"method": "notifications/progress", "params": {"message": ""}}
+        empty_size = len(json.dumps({"jsonrpc": "2.0", **notice}))
+        notice["params"] = {"message": "x" * (65536 - empty_size)}
+        for _ in range(128):
+            pipe.send(notice)
+        assert not pipe.state.exists()
+        pipe.initialize()
+        assert pipe.recovered()["generation"] == 1
+    finally:
+        pipe.close()
