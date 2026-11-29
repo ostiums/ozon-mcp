@@ -23,6 +23,7 @@ count = int(state.read_text()) + 1 if state.exists() else 1
 state.write_text(str(count))
 ready = False
 initialized = False
+replies = []
 mode = os.environ.get("FAKE_MODE", "")
 for line in sys.stdin:
     message = json.loads(line)
@@ -50,6 +51,15 @@ for line in sys.stdin:
         os._exit(7)
     elif method == "prompt":
         print(json.dumps({"jsonrpc": "2.0", "id": "roots", "method": "roots/list"}), flush=True)
+        result = {}
+    elif method is None:
+        replies.append([request_id, message["result"]])
+        continue
+    elif method == "replies":
+        result = replies
+    elif method == "cancel-prompt":
+        print(json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                          "params": {"requestId": "roots", "reason": "gone"}}), flush=True)
         result = {}
     elif method == "bad_stdout":
         print("not protocol", flush=True)
@@ -366,7 +376,7 @@ def test_idle_waits_for_outstanding_server_request_until_response_deadline(tmp_p
     try:
         pipe.initialize()
         assert "result" in pipe.request(2, "prompt")
-        assert pipe.receive("roots")["method"] == "roots/list"
+        assert pipe.messages.pop()["method"] == "roots/list"
         time.sleep(0.25)
         assert pipe.request(3, "ping")["result"]["generation"] == 1
         deadline = time.monotonic() + 5
@@ -391,3 +401,23 @@ def test_notifications_cannot_fill_the_restart_queue_on_an_unused_pipe(tmp_path:
         assert pipe.recovered()["generation"] == 1
     finally:
         pipe.close()
+
+
+def test_late_host_reply_never_reaches_a_replacement_child(client: PipeClient) -> None:
+    assert "result" in client.request(2, "prompt")
+    old = client.messages.pop()["id"]
+    assert "error" in client.request(3, "crash")
+    assert "result" in client.request(4, "prompt")
+    new = client.messages.pop()["id"]
+    client.send({"id": old, "result": "stale"})
+    client.send({"id": new, "result": "fresh"})
+    assert client.request(5, "replies")["result"] == [["roots", "fresh"]]
+
+
+def test_server_cancellation_uses_id_visible_to_host(client: PipeClient) -> None:
+    assert "result" in client.request(2, "prompt")
+    request_id = client.messages.pop()["id"]
+    assert "result" in client.request(3, "cancel-prompt")
+    assert client.messages.pop()["params"] == {"requestId": request_id, "reason": "gone"}
+    client.send({"id": request_id, "result": "late"})
+    assert client.request(4, "replies")["result"] == []

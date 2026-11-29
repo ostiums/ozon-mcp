@@ -27,6 +27,12 @@ MAX_PENDING = 1024
 
 
 @dataclass
+class ServerRequest:
+    child_id: str | int
+    deadline: float
+
+
+@dataclass
 class Child:
     process: subprocess.Popen[bytes]
     incoming: bytearray = field(default_factory=bytearray)
@@ -34,7 +40,7 @@ class Child:
     write_deadline: float = 0
     replay_id: str | None = None
     deadline: float = 0
-    server_requests: dict[str, float] = field(default_factory=dict)
+    server_requests: dict[str, ServerRequest] = field(default_factory=dict)
     deadlines: dict[str, float] = field(default_factory=dict)
     last_active: float = field(default_factory=time.monotonic)
 
@@ -45,7 +51,7 @@ class Child:
             return "child stdin stalled"
         if any(now >= end for end in self.deadlines.values()):
             return "host request timed out"
-        if any(now >= end for end in self.server_requests.values()):
+        if any(now >= request.deadline for request in self.server_requests.values()):
             return "server request timed out waiting for host"
         return None
 
@@ -233,11 +239,7 @@ class Supervisor:
         request_id = message.get("id")
         method = message.get("method")
         if method is None:
-            key = json.dumps(request_id)
-            if self.child is not None and key in self.child.server_requests:
-                del self.child.server_requests[key]
-                self.child.last_active = time.monotonic()
-                self._to_child(message)
+            self._host_response(message)
             return
         if method == "notifications/cancelled":
             self._cancel(message)
@@ -252,7 +254,7 @@ class Supervisor:
                 return
             self.pending[key] = message
         if method == "notifications/initialized":
-            if self.initialized is not None:
+            if self.initialized is not None or (self.initialize is None and not self.pending):
                 return
             self.initialized = message
         child = self.child
@@ -261,6 +263,15 @@ class Supervisor:
                 self._queue(message)
         else:
             self._to_child(message)
+
+    def _host_response(self, message: Json) -> None:
+        child = self.child
+        host_id = message.get("id")
+        if child is not None and isinstance(host_id, str):
+            request = child.server_requests.pop(host_id, None)
+            if request is not None:
+                child.last_active = time.monotonic()
+                self._to_child({**message, "id": request.child_id})
 
     def _cancel(self, message: Json) -> None:
         params = message.get("params")
@@ -336,21 +347,45 @@ class Supervisor:
             logger.info("child pid=%s restored initialization", child.process.pid)
             return
         if "method" in message:
-            if "id" in message:
-                child.server_requests[json.dumps(request_id)] = time.monotonic() + self.request_timeout
-        else:
-            key = json.dumps(request_id)
-            original = self.pending.pop(key, None) if key in child.deadlines else None
-            child.deadlines.pop(key, None)
-            child.last_active = time.monotonic()
-            if original is None:
-                logger.warning("discarded response without pending host request")
+            self._server_message(child, message)
+            return
+        key = json.dumps(request_id)
+        original = self.pending.pop(key, None) if key in child.deadlines else None
+        child.deadlines.pop(key, None)
+        if original is None:
+            logger.warning("discarded response without pending host request")
+            return
+        child.last_active = time.monotonic()
+        if original.get("method") == "initialize":
+            child.deadline = 0
+            if "result" in message:
+                self.initialize = original
+        self.failures = 0
+        self._to_host(message)
+
+    def _server_message(self, child: Child, message: Json) -> None:
+        if "id" in message:
+            request_id = message["id"]
+            if not isinstance(request_id, (str, int)) or isinstance(request_id, bool):
+                self._failed("child emitted invalid request id")
                 return
-            if original.get("method") == "initialize":
-                child.deadline = 0
-                if "result" in message:
-                    self.initialize = original
-            self.failures = 0
+            if len(child.server_requests) >= MAX_PENDING:
+                self._failed("too many pending server requests")
+                return
+            host_id = f"ozon-server-{uuid.uuid4().hex}"
+            child.server_requests[host_id] = ServerRequest(request_id, time.monotonic() + self.request_timeout)
+            message = {**message, "id": host_id}
+        elif message.get("method") == "notifications/cancelled":
+            params = message.get("params")
+            if not isinstance(params, dict):
+                return
+            for host_id, request in child.server_requests.items():
+                if request.child_id == params.get("requestId"):
+                    del child.server_requests[host_id]
+                    message = {**message, "params": {**params, "requestId": host_id}}
+                    break
+            else:
+                return
         self._to_host(message)
 
     def _release_queue(self) -> None:
