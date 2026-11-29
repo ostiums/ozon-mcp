@@ -8,6 +8,8 @@ Notable changes are documented here. The format follows
 
 ### Added
 
+- `runtime_health` checks the public browser and display, the configured proxy TCP listener and the installed Git revision. The deployment check supports `--check-only`.
+- `OZON_DISPLAY=private` gives the public browser owner its own authenticated Xvfb. Launch failures reach the caller and the private owner log.
 - Optional `OZON_BROWSER_CHANNEL=chrome` selects the installed stable Chrome channel. The default remains Playwright's Chromium.
 - `OZON_PUBLIC_DIAGNOSTICS=1` adds `owned_search` to the existing `session_status()` result. The probe does not launch, navigate, or adopt a tab. The field is omitted unless the flag is set. `owned_search_probe()` remains for a client that already lists it. `session_status()` gains no arguments. Live pages were not read here.
 - A public search records, at navigation return and at the tile deadline, the owned page's index, the context page count, other search-class pages as a count, elapsed milliseconds, and sorted query parameter names. `owned_search_probe()` repeats that read on the current owned page and does not navigate. Neither change reads another tab's body or returns a URL. Live pages were not read here.
@@ -19,6 +21,8 @@ Notable changes are documented here. The format follows
 
 ### Fixed
 
+- Supervised stdio retires idle children and bounds unanswered requests while keeping the host connection open. The shared browser owner expires incomplete tab requests and releases a stalled browser after its last client disconnects.
+- Public reads preserve HTTP failure statuses and recognized Chromium network errors. See the [reliability review](docs/reliability-review.md) for reproductions and rollout checks.
 - Login reuses an open browser instead of closing it first, and distinguishes network, access-denied and challenge titles. A network title is not described as a CAPTCHA.
 - Phone login fills ten national digits only after one confirmed `+7` country control. Ambiguous forms fail before fill. The code step does not claim push, SMS or a phone call.
 - A Chromium profile lock is removed only when its owner is this machine and the pid is dead. A live or foreign lock is left in place.
