@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import multiprocessing
 import os
+import select
 import signal
 import socket
 import tempfile
@@ -17,6 +18,7 @@ from playwright.sync_api import sync_playwright
 
 from ozon_mcp.errors import OzonError
 from ozon_mcp.session import transport
+from ozon_mcp.session.private_display import private_display
 from ozon_mcp.session.shared_browser import _runtime_dir, acquire_browser
 from ozon_mcp.settings import OzonSettings
 
@@ -213,3 +215,116 @@ def test_first_call_after_owner_exit_reconnects(monkeypatch: pytest.MonkeyPatch,
         session.close()
         if owner is not None:
             _stop_owner(owner, tmp_path)
+
+
+def _children(pid: int) -> list[int]:
+    return [int(child) for child in Path(f"/proc/{pid}/task/{pid}/children").read_text(encoding="utf-8").split()]
+
+
+@pytest.mark.parametrize("stop_signal", [signal.SIGTERM, signal.SIGKILL])
+def test_private_display_lifetime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stop_signal: signal.Signals) -> None:
+    monkeypatch.setenv("DISPLAY", ":65534")
+    options = {"display_mode": "private", "headless": False, "timeout": 10000}
+    lease = acquire_browser(tmp_path, options, 15)
+    try:
+        monkeypatch.setenv("DISPLAY", ":65533")
+        second = acquire_browser(tmp_path, options, 10)
+        try:
+            assert second.owner_pid == lease.owner_pid
+            with sync_playwright() as playwright:
+                _context, page = second.attach(playwright, 10)
+                assert page.evaluate("location.hash") == f"#{second.token}"
+        finally:
+            second.close()
+        base = _runtime_dir(tmp_path)
+        (auth,) = base.parent.glob(f"{base.name}.*.Xauthority")
+        assert auth.stat().st_mode & 0o077 == 0
+        (x_pid,) = (
+            pid
+            for child in _children(lease.owner_pid)
+            for pid in _children(child)
+            if Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip() == "Xvfb"
+        )
+        server_fd = os.pidfd_open(x_pid)
+    finally:
+        lease.close()
+        os.kill(lease.owner_pid, stop_signal)
+    try:
+        assert select.select([server_fd], [], [], 10)[0]
+    finally:
+        os.close(server_fd)
+    deadline = time.monotonic() + 10
+    while auth.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not auth.exists()
+
+
+def test_private_x_server_requires_cookie_and_releases_socket(tmp_path: Path) -> None:
+    with private_display(tmp_path / "browser", {"CUSTOM": "retained", "WAYLAND_DISPLAY": "old"}) as environment:
+        assert environment["CUSTOM"] == "retained"
+        assert "WAYLAND_DISPLAY" not in environment
+        number = environment["DISPLAY"][1:]
+        x_socket = Path("/tmp/.X11-unix") / f"X{number}"  # ruff: ignore[hardcoded-temp-file] - X11 socket
+        with socket.socket(socket.AF_UNIX) as unauthenticated:
+            unauthenticated.settimeout(2)
+            unauthenticated.connect(str(x_socket))
+            # Little-endian X11 setup request with empty authentication fields.
+            unauthenticated.sendall(bytes.fromhex("6c 00 0b 00 00 00 00 00 00 00 00 00"))
+            assert unauthenticated.recv(1) == b"\x00"
+    assert not x_socket.exists()
+
+
+def test_public_session_reconnects_after_private_browser_crash(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / "Default").mkdir()
+    monkeypatch.setenv("DISPLAY", ":65534")
+    monkeypatch.setattr(transport, "get_settings", lambda: OzonSettings(storefront="public", display="private"))
+    session = transport.OzonSession(profile_dir=tmp_path)
+    old_lease = None
+    try:
+        session._launch_browser()
+        old_lease = session._browser_lease
+        assert old_lease is not None
+        browser_pid = int((tmp_path / "SingletonLock").readlink().name.rsplit("-", 1)[1])
+        os.kill(browser_pid, signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while old_lease.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not old_lease.is_alive()
+        session._launch_browser()
+        assert session._browser_lease is not None
+        assert session._browser_lease.owner_pid != old_lease.owner_pid
+        assert session._page.evaluate("location.hash") == f"#{session._browser_lease.token}"
+    finally:
+        lease = session._browser_lease
+        session.close()
+        if lease is not None and lease is not old_lease:
+            _stop_owner(lease.owner_pid, tmp_path)
+
+
+def _start_blocked_display(base: Path) -> None:
+    with private_display(base):
+        raise AssertionError("The stalled Xvfb reported readiness.")
+
+
+def test_killed_owner_during_display_startup_reaps_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    executable = tmp_path / "Xvfb"
+    pidfile = tmp_path / "starting-server"
+    executable.write_text('#!/bin/sh\necho "$$" > "$PIDFILE"\nexec /bin/sleep 60\n')
+    executable.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("PIDFILE", str(pidfile))
+    owner = multiprocessing.get_context("spawn").Process(target=_start_blocked_display, args=(tmp_path / "browser",))
+    owner.start()
+    try:
+        deadline = time.monotonic() + 4
+        while not pidfile.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        pid = int(pidfile.read_text())
+    finally:
+        owner.kill()
+        owner.join(5)
+    deadline = time.monotonic() + 5
+    while Path(f"/proc/{pid}").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not Path(f"/proc/{pid}").exists()
+    assert not list(tmp_path.glob("*.Xauthority"))

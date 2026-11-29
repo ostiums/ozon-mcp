@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 from playwright.sync_api import Error, sync_playwright
 
 from ozon_mcp.errors import OzonError
+from ozon_mcp.session.private_display import private_display
 from ozon_mcp.session.profile_lock import clear_dead_profile_lock
 
 if TYPE_CHECKING:
@@ -73,7 +74,9 @@ def _runtime_dir(profile: Path) -> Path:
 
 def _fingerprint(options: dict[str, Any]) -> str:
     config = {k: v for k, v in options.items() if k not in {"timeout", "handle_sigterm"}}
-    config["display"] = os.environ.get("DISPLAY")
+    if config.get("display_mode", "inherited") == "inherited":
+        config.pop("display_mode", None)
+        config["display"] = os.environ.get("DISPLAY")
     config["protocol"] = _PROTOCOL
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
 
@@ -197,10 +200,13 @@ def _serve(base: Path, options: dict[str, Any], stop: threading.Event) -> None:
             **options,
             "args": [*options.get("args", []), "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1"],
         }
-        with sync_playwright() as playwright:
+        with ExitStack() as stack:
             try:
+                if options.pop("display_mode", "inherited") == "private" and not options.get("headless", True):
+                    options["env"] = stack.enter_context(private_display(base, options.get("env")))
+                playwright = stack.enter_context(sync_playwright())
                 context = playwright.chromium.launch_persistent_context(**options)
-            except Error as error:
+            except (Error, OzonError) as error:
                 _report_startup_failure(listener, error, options)
                 return
             try:
@@ -211,7 +217,7 @@ def _serve(base: Path, options: dict[str, Any], stop: threading.Event) -> None:
     address.unlink(missing_ok=True)
 
 
-def _report_startup_failure(listener: socket.socket, error: Error, options: dict[str, Any]) -> None:
+def _report_startup_failure(listener: socket.socket, error: Exception, options: dict[str, Any]) -> None:
     detail = str(error).splitlines()[0]
     for secret in options.get("proxy", {}).values():
         if secret:
