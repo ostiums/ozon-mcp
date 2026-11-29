@@ -346,11 +346,16 @@ def test_public_session_reconnects_after_private_browser_crash(monkeypatch: pyte
         old_lease = session._browser_lease
         assert old_lease is not None
         browser_pid = int((tmp_path / "SingletonLock").readlink().name.rsplit("-", 1)[1])
-        os.kill(browser_pid, signal.SIGKILL)
-        deadline = time.monotonic() + 10
-        while old_lease.is_alive() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert not old_lease.is_alive()
+        browser_fd = os.pidfd_open(browser_pid)
+        try:
+            os.kill(old_lease.owner_pid, signal.SIGSTOP)
+            os.kill(browser_pid, signal.SIGKILL)
+            assert select.select([browser_fd], [], [], 10)[0]
+            assert not select.select([old_lease.connection], [], [], 0)[0]
+            assert not old_lease.is_alive()
+        finally:
+            os.kill(old_lease.owner_pid, signal.SIGCONT)
+            os.close(browser_fd)
         session._launch_browser()
         assert session._browser_lease is not None
         assert session._browser_lease.owner_pid != old_lease.owner_pid

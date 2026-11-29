@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -18,7 +19,7 @@ import threading
 import time
 import uuid
 from contextlib import ExitStack, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -30,7 +31,7 @@ from ozon_mcp.session.private_display import private_display
 from ozon_mcp.session.profile_lock import clear_dead_profile_lock
 
 if TYPE_CHECKING:
-    from playwright.sync_api import BrowserContext, Page, Playwright
+    from playwright.sync_api import Browser, BrowserContext, Page, Playwright
 
 _IDLE_SECONDS = 30.0
 _PROTOCOL = 1
@@ -43,15 +44,26 @@ class BrowserLease:
     token: str
     owner_pid: int
 
+    _browser_fd: int | None = field(default=None, init=False, repr=False)
+
     def close(self) -> None:
         self.connection.close()
+        if self._browser_fd is not None:
+            os.close(self._browser_fd)
+            self._browser_fd = None
 
     def is_alive(self) -> bool:
         if self.connection.fileno() < 0:
             return False
+        poll = select.poll()
         try:
-            readable, _writable, _errors = select.select([self.connection], [], [], 0)
-            return not readable or bool(self.connection.recv(1, socket.MSG_PEEK))
+            poll.register(self.connection, select.POLLIN)
+            if self._browser_fd is not None:
+                poll.register(self._browser_fd, select.POLLIN)
+            ready = dict(poll.poll(0))
+            if self._browser_fd is not None and self._browser_fd in ready:
+                return False
+            return self.connection.fileno() not in ready or bool(self.connection.recv(1, socket.MSG_PEEK))
         except OSError:
             return False
 
@@ -61,7 +73,26 @@ class BrowserLease:
         pages = [page for page in context.pages if page.url == f"about:blank#{self.token}"]
         if len(pages) != 1:
             raise OzonError("Shared browser did not provide the client's tab.")
+        if self._browser_fd is None:
+            self._browser_fd = _browser_pidfd(browser)
         return context, pages[0]
+
+
+def _browser_pidfd(browser: Browser) -> int | None:
+    if not hasattr(os, "pidfd_open"):
+        return None
+    session = browser.new_browser_cdp_session()
+    try:
+        processes = session.send("SystemInfo.getProcessInfo")["processInfo"]
+    finally:
+        session.detach()
+    pid = next(process["id"] for process in processes if process["type"] == "browser")
+    try:
+        return os.pidfd_open(pid)
+    except OSError as exc:
+        if exc.errno in {errno.ENOSYS, errno.EPERM, errno.EACCES, errno.ENODEV}:
+            return None
+        raise
 
 
 def _runtime_dir(profile: Path) -> Path:
