@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 
 _IDLE_SECONDS = 30.0
 _PROTOCOL = 1
+_MAX_REQUEST_BYTES = 128
+_MAX_RESPONSE_BYTES = 4096
 
 
 @dataclass
@@ -141,8 +143,8 @@ def acquire_browser(profile: Path, options: dict[str, Any], timeout: float) -> B
 def _request_lease(connection: socket.socket, fingerprint: str) -> BrowserLease:
     connection.sendall((fingerprint + "\n").encode())
     response = bytearray()
-    while b"\n" not in response and len(response) < 4096:
-        chunk = connection.recv(4096)
+    while b"\n" not in response and len(response) < _MAX_RESPONSE_BYTES:
+        chunk = connection.recv(_MAX_RESPONSE_BYTES)
         if not chunk:
             raise ConnectionError("Browser owner stopped before assigning a tab.")
         response.extend(chunk)
@@ -199,7 +201,7 @@ class _Client:
         if not data or self.page is not None:
             raise ConnectionError("Lease ended.")
         self.received += data
-        if len(self.received) > 128:
+        if len(self.received) > _MAX_REQUEST_BYTES:
             raise ConnectionError("Invalid lease request.")
         if b"\n" not in self.received:
             return
@@ -269,11 +271,10 @@ def _startup_detail(error: Exception, options: dict[str, Any]) -> str:
 
 
 def _startup_message(detail: str) -> bytes:
-    # Account for JSON escapes and the terminating newline in the wire limit.
-    detail = detail[:4096]
+    detail = detail[:_MAX_RESPONSE_BYTES]
     while True:
         frame = (json.dumps({"error": f"Shared browser launch failed: {detail}"}) + "\n").encode()
-        if len(frame) <= 4096:
+        if len(frame) <= _MAX_RESPONSE_BYTES:
             return frame
         detail = detail[: len(detail) * 3 // 4] + "…"
 
@@ -299,16 +300,20 @@ def _report_startup_failure(listener: socket.socket, base: Path, error: Exceptio
                 listener.settimeout(0)
         for connection in pending:
             with suppress(OSError):
-                request = bytearray()
-                while len(request) < 128:
-                    connection.settimeout(max(0, deadline - time.monotonic()))
-                    chunk = connection.recv(128 - len(request))
-                    if not chunk:
-                        break
-                    request.extend(chunk)
-                    if b"\n" in request:
-                        connection.sendall(message)
-                        break
+                _send_startup_failure(connection, message, deadline)
+
+
+def _send_startup_failure(connection: socket.socket, message: bytes, deadline: float) -> None:
+    request = bytearray()
+    while len(request) < _MAX_REQUEST_BYTES:
+        connection.settimeout(max(0, deadline - time.monotonic()))
+        chunk = connection.recv(_MAX_REQUEST_BYTES - len(request))
+        if not chunk:
+            return
+        request.extend(chunk)
+        if b"\n" in request:
+            connection.sendall(message)
+            return
 
 
 def _serve_clients(
