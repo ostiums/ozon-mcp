@@ -21,7 +21,7 @@ class SupervisorSettings(BaseSettings):
     """Maximum seconds a supervised MCP request may remain unanswered."""
 
     idle_seconds: int = 600
-    """Seconds before releasing an idle browser or supervised stdio child."""
+    """Seconds before the supervisor retires an idle stdio child."""
 
 
 class OzonSettings(SupervisorSettings):

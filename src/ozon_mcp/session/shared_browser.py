@@ -216,9 +216,7 @@ def _endpoint(profile: Path) -> str:
     except (OSError, ValueError) as exc:
         raise OzonError("Browser did not publish a valid local debugging endpoint.") from exc
     if (
-        not port.isascii()
-        or not port.isdigit()
-        or len(port) > 5
+        not re.fullmatch(r"[0-9]{1,5}", port)
         or not 0 < int(port) < 65536
         or not re.fullmatch(r"/devtools/browser/[A-Za-z0-9_-]+", path)
     ):

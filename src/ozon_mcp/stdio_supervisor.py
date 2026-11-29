@@ -39,17 +39,17 @@ class Child:
     outgoing: bytearray = field(default_factory=bytearray)
     write_deadline: float = 0
     replay_id: str | None = None
-    deadline: float = 0
+    initialize_deadline: float = 0
     server_requests: dict[str, ServerRequest] = field(default_factory=dict)
-    deadlines: dict[str, float] = field(default_factory=dict)
+    host_request_deadlines: dict[str, float] = field(default_factory=dict)
     last_active: float = field(default_factory=time.monotonic)
 
     def timeout_reason(self, now: float) -> str | None:
-        if self.deadline and now >= self.deadline:
+        if self.initialize_deadline and now >= self.initialize_deadline:
             return "initialize timed out"
         if self.write_deadline and now >= self.write_deadline:
             return "child stdin stalled"
-        if any(now >= end for end in self.deadlines.values()):
+        if any(now >= end for end in self.host_request_deadlines.values()):
             return "host request timed out"
         if any(now >= request.deadline for request in self.server_requests.values()):
             return "server request timed out waiting for host"
@@ -141,7 +141,7 @@ class Supervisor:
             elif now - child.last_active >= self.idle_seconds and not any((
                 self.pending,
                 self.queued,
-                child.deadline,
+                child.initialize_deadline,
                 child.server_requests,
                 child.outgoing,
             )):
@@ -340,7 +340,7 @@ class Supervisor:
                 self._failed("initialize replay failed")
                 return
             child.replay_id = None
-            child.deadline = 0
+            child.initialize_deadline = 0
             if self.initialized is not None:
                 self._to_child(self.initialized)
             self._release_queue()
@@ -350,14 +350,14 @@ class Supervisor:
             self._server_message(child, message)
             return
         key = json.dumps(request_id)
-        original = self.pending.pop(key, None) if key in child.deadlines else None
-        child.deadlines.pop(key, None)
+        original = self.pending.pop(key, None) if key in child.host_request_deadlines else None
+        child.host_request_deadlines.pop(key, None)
         if original is None:
             logger.warning("discarded response without pending host request")
             return
         child.last_active = time.monotonic()
         if original.get("method") == "initialize":
-            child.deadline = 0
+            child.initialize_deadline = 0
             if "result" in message:
                 self.initialize = original
         self.failures = 0
@@ -399,9 +399,9 @@ class Supervisor:
         if child is None or child.process.stdin is None:
             return
         if message.get("method") == "initialize":
-            child.deadline = time.monotonic() + self.handshake_timeout
+            child.initialize_deadline = time.monotonic() + self.handshake_timeout
         if "method" in message and "id" in message and (child.replay_id is None or message["id"] != child.replay_id):
-            child.deadlines[json.dumps(message["id"])] = time.monotonic() + self.request_timeout
+            child.host_request_deadlines[json.dumps(message["id"])] = time.monotonic() + self.request_timeout
         if not child.outgoing:
             child.write_deadline = time.monotonic() + self.request_timeout
         child.outgoing.extend(json.dumps(message, separators=(",", ":")).encode() + b"\n")
