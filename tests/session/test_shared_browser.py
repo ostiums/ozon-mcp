@@ -216,9 +216,12 @@ def test_launch_stderr_is_bounded_and_scrubbed_on_both_channels(tmp_path: Path) 
     )
 
 
-def test_disconnected_peer_does_not_hide_failure_from_queued_clients(tmp_path: Path) -> None:
+def test_disconnected_peer_does_not_hide_failure_from_queued_clients(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
     base = tmp_path / "owner"
-    address = str(base.with_suffix(".sock"))
+    address = "owner.sock"
     with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as waiting:
         listener.bind(address)
         listener.listen()
