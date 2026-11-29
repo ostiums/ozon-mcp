@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import BrowserType, sync_playwright
 
 from ozon_mcp.errors import OzonError
 from ozon_mcp.session import shared_browser, transport
@@ -30,6 +30,8 @@ from ozon_mcp.settings import OzonSettings
 
 if TYPE_CHECKING:
     from multiprocessing.connection import Connection
+
+    from playwright.sync_api import Browser, BrowserContext
 
 
 def _client(pipe: Connection, profile: str) -> None:
@@ -553,7 +555,9 @@ def test_stalled_browser_owner_releases_profile_after_last_disconnect(tmp_path: 
                     assert page.evaluate("location.hash") == f"#{replacement.token}"
                 assert all(select.select([fd], [], [], 2)[0] for fd in fds)
                 assert not authority.exists()
-                assert json.loads(base.with_suffix(".log").read_bytes())["error"].startswith("Retired stalled")
+                diagnostic = json.loads(base.with_suffix(".log").read_bytes())
+                assert diagnostic["error"].startswith("Retired stalled")
+                assert diagnostic["phase"] == "serve_tabs"
             finally:
                 replacement.close()
                 _stop_owner(replacement.owner_pid, tmp_path)
@@ -695,6 +699,7 @@ def test_stalled_driver_during_launch_releases_its_chrome_before_cdp(tmp_path: P
                 assert page.evaluate("location.hash") == f"#{replacement.token}"
                 assert select.select([browser_fd], [], [], 0)[0]
                 assert select.select([driver_fd], [], [], 0)[0]
+                assert json.loads(_runtime_dir(tmp_path).with_suffix(".log").read_bytes())["phase"] == "launch_browser"
             finally:
                 replacement.close()
                 _stop_owner(replacement.owner_pid, tmp_path)
@@ -766,3 +771,36 @@ def test_launch_configuration_size_limit_includes_all_bytes(monkeypatch: pytest.
     with pytest.raises(OzonError, match="size limit"):
         acquire_browser(tmp_path, {"locale": "en"}, 3)
     assert not _runtime_dir(tmp_path).with_suffix(".sock").exists()
+
+
+def _slow_startup_owner(profile: Path) -> None:
+    launch = BrowserType.launch_persistent_context
+    pin = shared_browser._OwnerWatchdog.pin_browser
+
+    def slow_launch(browser_type: BrowserType, **options: Any) -> BrowserContext:
+        time.sleep(2.8)
+        return launch(browser_type, **options)
+
+    def slow_pin(watchdog: shared_browser._OwnerWatchdog, browser: Browser | None) -> None:
+        time.sleep(2.8)
+        pin(watchdog, browser)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(BrowserType, "launch_persistent_context", slow_launch)
+        patch.setattr(shared_browser._OwnerWatchdog, "pin_browser", slow_pin)
+        patch.setattr(shared_browser, "_IDLE_SECONDS", 0.5)
+        shared_browser._serve(
+            _runtime_dir(profile), {"headless": True, "user_data_dir": str(profile), "timeout": 5000}, threading.Event()
+        )
+
+
+def test_successful_launch_progress_resets_the_unleased_watchdog(tmp_path: Path) -> None:
+    owner = multiprocessing.get_context("spawn").Process(target=_slow_startup_owner, args=(tmp_path,))
+    owner.start()
+    try:
+        owner.join(15)
+        assert owner.exitcode == 0
+    finally:
+        if owner.is_alive():
+            owner.terminate()
+            owner.join(5)

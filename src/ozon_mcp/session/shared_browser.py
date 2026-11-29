@@ -310,6 +310,7 @@ class _OwnerWatchdog:
         self.timeout = timeout
         self.lock = threading.Lock()
         self.progress = time.monotonic()
+        self.phase = "start_owner"
         self.leases: set[socket.socket] = set()
         self.finished = threading.Event()
 
@@ -350,8 +351,9 @@ class _OwnerWatchdog:
                 os._exit(1)
 
     def record_stall(self) -> None:
+        message = {"error": "Retired stalled local browser owner after all leases closed.", "phase": self.phase}
         with suppress(OSError):
-            _write_owner_log(self.base, b'{"error":"Retired stalled local browser owner after all leases closed."}\n')
+            _write_owner_log(self.base, (json.dumps(message) + "\n").encode())
 
     def pin_browser(self, browser: Browser | None) -> None:
         if browser is None or not hasattr(os, "pidfd_open"):
@@ -362,8 +364,9 @@ class _OwnerWatchdog:
             with self.lock:
                 self.browser = (pid, fd)
 
-    def refresh(self) -> None:
+    def refresh(self, phase: str) -> None:
         with self.lock:
+            self.phase = phase
             self.progress = time.monotonic()
 
     def grant(self, connection: socket.socket) -> None:
@@ -400,16 +403,24 @@ def _serve(base: Path, options: dict[str, Any], stop: threading.Event) -> None:
         with watchdog.watching(), ExitStack() as stack:
             try:  # ruff: ignore[too-many-statements-in-try-clause] - single startup reporting boundary
                 if options.pop("display_mode", "inherited") == "private" and not options.get("headless", True):
+                    watchdog.refresh("start_display")
                     options["env"] = stack.enter_context(private_display(base, options.get("env")))
+                watchdog.refresh("start_driver")
                 playwright = stack.enter_context(sync_playwright())
-                watchdog.refresh()
+                watchdog.refresh("launch_browser")
                 context = stack.enter_context(playwright.chromium.launch_persistent_context(**options))
+                watchdog.refresh("identify_browser")
                 watchdog.pin_browser(context.browser)
                 endpoint = _endpoint(profile)
             except (Error, OSError, OzonError) as error:
+                watchdog.refresh("handle_launch_failure")
                 _report_startup_failure(listener, base, error, options)
                 return
-            _serve_clients(listener, selector, context, endpoint, fingerprint, stop, watchdog)
+            watchdog.refresh("serve_tabs")
+            try:
+                _serve_clients(listener, selector, context, endpoint, fingerprint, stop, watchdog)
+            finally:
+                watchdog.refresh("close_browser")
     address.unlink(missing_ok=True)
 
 
@@ -496,7 +507,7 @@ def _serve_clients(
     heartbeat = context.pages[0] if context.pages else context.new_page()
     try:
         while not stop.is_set() and (watchdog.leases or time.monotonic() - idle_since < _IDLE_SECONDS):
-            watchdog.refresh()
+            watchdog.refresh("serve_tabs")
             heartbeat.wait_for_timeout(50)
             for connection, client in list(clients.items()):
                 if client.page is None and time.monotonic() >= client.deadline:
