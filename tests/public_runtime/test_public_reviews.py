@@ -81,13 +81,14 @@ def test_browser_review_read_does_not_stop_at_product_heading(browser_session: A
         catalog.get_reviews("2859492815", limit=1)
 
 
-def test_browser_review_challenge_propagates(browser_session: Any) -> None:
+@pytest.mark.parametrize(("status", "reason"), [(200, "antibot"), (403, r"HTTP 403.*antibot")])
+def test_browser_review_challenge_propagates(browser_session: Any, status: int, reason: str) -> None:
     page, _ = browser_session
     page.route(
         "**/*",
-        lambda route: route.fulfill(status=403, content_type="text/html", body="<title>Antibot challenge</title>"),
+        lambda route: route.fulfill(status=status, content_type="text/html", body="<title>Antibot challenge</title>"),
     )
-    with pytest.raises(OzonError, match="antibot"):
+    with pytest.raises(OzonError, match=reason):
         catalog.get_reviews("2859492815", limit=1)
 
 

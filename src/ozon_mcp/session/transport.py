@@ -33,7 +33,7 @@ from urllib.parse import quote, urljoin, urlsplit
 
 from curl_cffi import CurlOpt, requests as curl_requests
 from playwright.async_api import Page as AsyncPage
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
 from ozon_mcp.constants import (
     ACTION_URL,
@@ -356,7 +356,7 @@ def _response_redirect_detail(response: Any, status: int, url: str) -> str:
     return _redirect_detail(location, url)
 
 
-class OzonSession:
+class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser operations
     """Persistent-profile browser plus a curl_cffi transport (thread-safe)."""
 
     def __init__(self, profile_dir: Path | None = None) -> None:
@@ -600,11 +600,16 @@ class OzonSession:
 
     def _browser_is_signed_in(self) -> bool:
         """Whether the profile still holds a session, judged by its own cookie."""
+        return self._cookie_user() is not None
+
+    def _cookie_user(self) -> str | None:
         try:
-            user = next((c for c in self._context.cookies() if c["name"] == "__Secure-user-id"), None)
-        except Exception:
-            return False
-        return bool(user and user.get("value") not in {"", _GUEST_USER_ID})
+            cookies = self._context.cookies()
+        except PlaywrightError:
+            raise OzonError("The browser could not read the sign-in cookie. Sign-in is unknown.") from None
+        cookie = next((c for c in cookies if c["name"] == "__Secure-user-id"), None)
+        value = (cookie or {}).get("value")
+        return str(value) if value and value != _GUEST_USER_ID else None
 
     def _ensure_http(self) -> None:
         # The browser is deliberately kept alive: it owns the profile, so closing
@@ -1144,13 +1149,19 @@ class OzonSession:
             self._logging_in = not signed_in
             return signed_in
 
+    def probe_public_browser(self) -> None:
+        """Check the owned renderer with a constant expression, without reading the site."""
+        if get_settings().storefront != "public":
+            raise OzonError("Only public mode supports a local browser probe.")
+        with self._lock:
+            self._ensure_browser()
+            self._page.wait_for_function("() => true", polling=50, timeout=2000).dispose()
+
     def signed_in_user(self) -> str | None:
         """The account id the profile currently holds, if any."""
         with self._lock:
             self._ensure_browser()
-            cookie = next((c for c in self._context.cookies() if c["name"] == "__Secure-user-id"), None)
-            value = (cookie or {}).get("value")
-            return str(value) if value and value != _GUEST_USER_ID else None
+            return self._cookie_user()
 
     def has_backup(self) -> bool:
         return (self._backup / "Default").exists()

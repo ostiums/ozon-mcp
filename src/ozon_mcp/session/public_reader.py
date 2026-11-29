@@ -16,7 +16,7 @@ from urllib.parse import unquote, urlsplit
 
 from playwright.async_api import Error as PlaywrightError, Page
 
-from ozon_mcp.errors import OzonError
+from ozon_mcp.errors import OzonError, RateLimitedError, UpstreamError
 from ozon_mcp.parsing.public_reviews import NO_REVIEWS_SUBTITLE, NO_REVIEWS_TITLE, review_link, review_urls_match
 from ozon_mcp.parsing.public_storefront import (
     PUBLIC_PAGE_READER,
@@ -29,6 +29,7 @@ from ozon_mcp.parsing.public_storefront import (
 )
 from ozon_mcp.parsing.visible_cards import EMPTY_RESULT_PHRASES, PUBLIC_TILE_SELECTOR, PUBLIC_TILE_STAGES
 from ozon_mcp.parsing.visible_product import PUBLIC_PRODUCT_SELECTOR
+from ozon_mcp.session.page_health import chromium_network_code, classify_page_title, health_message
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -250,12 +251,27 @@ class _PublicRead:
             self.sample.get("url", ""), self.url
         )
 
+    async def error_title(self, response_url: str) -> str:
+        """Classify an observed title within a short budget before surfacing the HTTP status."""
+        try:
+            async with asyncio.timeout(min(0.25, max(0, self.deadline - self.clock()))):
+                title = await self.page.title()
+                if self.page.url == response_url:
+                    return health_message(classify_page_title(title)) or ""
+        except (PlaywrightError, TimeoutError):
+            return ""
+        return ""
+
     async def run(self, readiness_deadline: float) -> dict[str, Any] | None:
         async with asyncio.timeout(max(0, readiness_deadline - self.clock())):
             await self.page.bring_to_front()
-            await self.page.goto(
+            response = await self.page.goto(
                 self.url, wait_until="commit", timeout=max(1, int((readiness_deadline - self.clock()) * 1000))
             )
+        if response is not None and response.status >= 400:
+            if response.status == 429:
+                raise RateLimitedError
+            raise UpstreamError(response.status, await self.error_title(response.url))
         self.stage = "readiness"
         last_identity = None
         ready_since = None
@@ -299,7 +315,9 @@ async def read_owned_public(
             return data
     except TimeoutError:
         pass
-    except PlaywrightError:
+    except PlaywrightError as exc:
+        if code := chromium_network_code(exc):
+            raise UpstreamError(0, code) from None
         failed = True  # Do not echo browser errors containing URL/account text.
     state.sample = await _failure_probe(page, state.sample, deadline=probe_deadline, clock=clock)
     lead = (

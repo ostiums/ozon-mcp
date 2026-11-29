@@ -91,7 +91,7 @@ class Client:
             self.process.kill()
             await self.process.wait()
 
-    async def close(self) -> None:
+    async def close(self, *, kill_on_timeout: bool = True) -> None:
         if self.process is None or self.process.returncode is not None:
             return
         if self.process.stdin is not None:
@@ -99,6 +99,8 @@ class Client:
         try:
             await asyncio.wait_for(self.process.wait(), timeout=20)
         except TimeoutError:
+            if not kill_on_timeout:
+                raise RuntimeError("Verification launcher did not exit after stdin closed") from None
             await self.kill()
 
 

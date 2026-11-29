@@ -6,8 +6,19 @@ from pydantic import Field
 
 from ozon_mcp.dependencies import run_blocking
 from ozon_mcp.mcp_server import mcp
-from ozon_mcp.models.session import LoginStep, SessionStatus
-from ozon_mcp.services import session
+from ozon_mcp.models.session import LoginStep, RuntimeHealth, SessionStatus
+from ozon_mcp.services import runtime, session
+
+
+@mcp.tool()
+async def runtime_health() -> RuntimeHealth:
+    """Check local runtime dependencies and installed package identity. In public mode this
+    can start the configured display and browser and probe the client's owned tab.
+    A configured proxy is checked by opening a TCP connection without sending data.
+    The probe makes no storefront navigation, authentication or upstream request.
+    Use session_status() separately to observe the profile's sign-in cookie and permissions.
+    """
+    return await runtime.runtime_health()
 
 
 @mcp.tool()
@@ -23,6 +34,8 @@ async def session_status() -> SessionStatus:
     no orders, no balances, no explanation. Recovery is start_login() +
     submit_login_code(), and backup_available=true means it will most likely
     recover by itself on the next call.
+    Sign-in is observed from the profile's cookie. If the browser cannot report it,
+    the call fails and sign-in is unknown. Use runtime_health() to check local dependencies.
     Call session_status() with no arguments. OZON_PUBLIC_DIAGNOSTICS=1 adds
     owned_search, a no-navigation read of the page this process already owns.
     The field is absent unless that flag is set. It does not launch, navigate,

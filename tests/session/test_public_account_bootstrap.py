@@ -160,3 +160,21 @@ async def test_real_browser_cold_fetch_and_redirect_refusal() -> None:
             OzonSession()._page_from(redirect["text"], redirect["status"], "composer", 0)
         await context.close()
         await browser.close()
+
+
+def test_unobservable_cookie_is_unknown_for_status_and_account_requests() -> None:
+    session = OzonSession()
+    session._context = Mock()
+    session._context.cookies.side_effect = PlaywrightError("private browser URL")
+    session._ensure_browser = Mock()
+    session._page = Mock()
+    session._page.is_closed.return_value = False
+    for operation in (
+        session.signed_in_user,
+        lambda: session._request_in_browser("POST", COMPOSER_URL, {}, "composer"),
+    ):
+        with pytest.raises(OzonError, match="Sign-in is unknown") as exc:
+            operation()
+        assert not isinstance(exc.value, SessionExpiredError)
+        assert "private" not in str(exc.value)
+    session._page._sync.assert_not_called()

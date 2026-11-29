@@ -16,6 +16,7 @@ from playwright.async_api import Error as PlaywrightError
 
 from ozon_mcp.constants import HOME_URL
 from ozon_mcp.errors import OzonError
+from ozon_mcp.session.page_health import chromium_network_code
 from ozon_mcp.utils.serde import dumps
 
 if TYPE_CHECKING:
@@ -78,10 +79,12 @@ async def request_on_owned_page(
             )
     except OzonError:
         raise
-    except (PlaywrightError, TimeoutError, RuntimeError):
+    except (PlaywrightError, TimeoutError, RuntimeError) as exc:
         # Browser exceptions can echo URLs or account text. A failed command may
         # have committed upstream, so never replay it here.
-        raise OzonError("Owned-browser account request failed or timed out; outcome is unknown. Not retried.") from None
+        detail = chromium_network_code(exc) if isinstance(exc, PlaywrightError) else None
+        message = "Owned-browser account request failed or timed out; outcome is unknown. Not retried."
+        raise OzonError(f"{message} {detail}" if detail else message) from None
 
 
 async def _ensure_origin(page: Page, budget: float, check_title: Callable[[str], None]) -> None:
