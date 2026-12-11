@@ -27,7 +27,7 @@ _SKIP_TAGS: Final = frozenset({"script", "style", "noscript", "template", "ifram
 _VOID_TAGS: Final = frozenset({"area", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "wbr"})
 _TITLE_CLASS: Final = "tsBody500Medium"
 _PRICE_CLASS: Final = "tsHeadline500Medium"
-_DELIVERY_DATE: Final = re.compile(
+DELIVERY_DATE: Final = re.compile(
     r"сегодня|завтра|послезавтра|за\s+(?:час|\d+\s+минут[уы]?)|"
     r"(?:с\s+)?(?:[1-9]|[12][0-9]|3[01])\s+(?:января|февраля|марта|апреля|мая|июня|июля|"
     r"августа|сентября|октября|ноября|декабря)",
@@ -156,7 +156,7 @@ def _delivery_badges(tile: _Node) -> set[str]:
         and node.parent.tag == "div"
         and node.parent.parent is not None
         and node.parent.parent.tag == "button"
-        and _DELIVERY_DATE.fullmatch(label := _text(node))
+        and DELIVERY_DATE.fullmatch(label := _text(node))
     }
 
 

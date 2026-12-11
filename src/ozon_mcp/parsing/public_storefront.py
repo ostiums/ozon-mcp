@@ -61,12 +61,13 @@ PUBLIC_PAGE_READER = """() => {
     'div[data-widget="infiniteVirtualPaginator"]',
     '[itemscope][itemtype$="/Product"]', '[itemscope][itemtype$="/Review"]',
     ...["webProductHeading", "webPrice", "webShortCharacteristics", "webCharacteristics",
-        "webNutritionInfo", "webDescription", "webCurrentSeller", "webDelivery"]
+        "webNutritionInfo", "webDescription", "webCurrentSeller"]
       .map(name => 'div[data-widget="' + name + '"]')
   ];
+  const productPage = location.pathname.startsWith("/product/");
   const visible = document.createElement("div");
   for (const original of document.querySelectorAll(selectors.join(','))) {
-    if (!original.getClientRects().length) continue;
+    if (!original.getClientRects().length || original.closest('[hidden], [aria-hidden="true"]')) continue;
     const copy = original.cloneNode(true);
     const sources = [original, ...original.querySelectorAll('*')];
     const copies = [copy, ...copy.querySelectorAll('*')];
@@ -76,8 +77,47 @@ PUBLIC_PAGE_READER = """() => {
         copies[i].setAttribute('hidden', '');
       }
     }
-    copy.querySelectorAll("script, style, noscript, template, iframe, [hidden]").forEach(n => n.remove());
+    copy.querySelectorAll('script, style, noscript, template, iframe, [hidden], [aria-hidden="true"]')
+      .forEach(n => n.remove());
+    if (productPage) copy.querySelectorAll('[data-widget="webAddToCart"], [data-widget="addressBookBarWeb"]')
+      .forEach(n => n.remove());
     if (!copy.hidden) visible.appendChild(copy);
+  }
+  // Keep the text and its widget ancestry so the parser can identify the product
+  // and pickup point without collecting header or purchase-control attributes.
+  const delivery = document.implementation.createHTMLDocument().createElement('div');
+  if (productPage) {
+    const copies = new Map([[document.body, delivery]]);
+    function deliveryPath(node) {
+      if (copies.has(node)) return copies.get(node);
+      const parent = deliveryPath(node.parentElement);
+      const copy = delivery.ownerDocument.createElement(node.localName);
+      if (node.hasAttribute('data-widget')) copy.dataset.widget = node.dataset.widget;
+      if (node.hasAttribute('data-content')) copy.setAttribute('data-content', '');
+      for (const name of ['tsCompact400Small', 'tsBody400Small', 'tsBodyControl400Small', 'tile-root']) {
+        if (node.classList.contains(name)) copy.classList.add(name);
+      }
+      parent.append(copy);
+      copies.set(node, copy);
+      return copy;
+    }
+    const fields = [
+      '[data-widget="webDelivery"]',
+      '[data-widget="webAddToCart"] button span.tsCompact400Small',
+      '[data-widget="addressBookBarWeb"] [data-content] button .tsBodyControl400Small',
+      '[data-widget="addressBookBarWeb"] [data-content] span.tsBody400Small'
+    ];
+    const selector = fields.join(',');
+    for (const field of document.body.querySelectorAll(selector)) {
+      if (field.parentElement.closest(selector)) continue;
+      const walker = document.createTreeWalker(field, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const node = walker.currentNode.parentElement;
+        if (node.closest('script, style, noscript, template, iframe, [hidden], [aria-hidden="true"]') ||
+            !node.getClientRects().length || getComputedStyle(node).visibility !== 'visible') continue;
+        if (walker.currentNode.textContent.trim()) deliveryPath(node).append(walker.currentNode.textContent);
+      }
+    }
   }
   const reviewLinks = [...document.querySelectorAll('a[rel~="next"], link[rel~="next"]')]
     .filter(n => n.tagName === 'LINK' || (n.getClientRects().length &&
@@ -89,7 +129,7 @@ PUBLIC_PAGE_READER = """() => {
       .map(n => [n.id.slice(6), n.getAttribute('data-state')])
   );
   return { title: document.title || "", url: location.href, documentEpoch: performance.timeOrigin,
-           jsonLd, microdata, reviewLinks, widgetStates, html: visible.innerHTML || "" };
+           jsonLd, microdata, reviewLinks, widgetStates, deliveryHtml: delivery.innerHTML, html: visible.innerHTML };
 }"""
 
 # Owned-page state at a tile deadline. No markup, URL, cookies, or storage.

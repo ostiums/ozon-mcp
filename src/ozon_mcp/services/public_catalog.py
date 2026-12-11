@@ -12,6 +12,7 @@ from ozon_mcp.parsing.public_reviews import PublicReviewCollection, review_urls_
 from ozon_mcp.parsing.public_storefront import (
     PublicProduct,
     format_public_diagnostics,
+    product_link,
     products_from_document,
 )
 from ozon_mcp.settings import get_settings
@@ -59,14 +60,12 @@ def search_public(
 
 def product_public(sku: str) -> ProductCard:
     """The product page's own declared card. A different SKU is not returned."""
-    products = [product for product in _declared_products(f"/product/{sku}/") if product.sku == sku]
-    if len(products) != 1:
-        message = "Public product page did not declare this SKU. Nothing was read."
-        raise OzonError(message)
-    product = products[0]
+    product, estimate = _product_and_delivery(sku, require_single=False)
     return ProductCard(
         title=product.title,
         sku=product.sku,
+        delivery=estimate.delivery,
+        address=estimate.address,
         url=product.url,
         pack_weight=product.pack_weight,
         nutrition=product.nutrition,
@@ -182,11 +181,22 @@ def _sort_key(tile: Tile, *, descending: bool) -> tuple[bool, int]:
 
 def delivery_public(sku: str) -> DeliveryEstimate:
     """Read only an explicit public delivery declaration for the requested SKU."""
+    _, estimate = _product_and_delivery(sku)
+    return estimate
+
+
+def _product_and_delivery(sku: str, *, require_single: bool = True) -> tuple[PublicProduct, DeliveryEstimate]:
     document = get_session().read_public_page(f"/product/{sku}/")
-    products = products_from_document(document)
-    if not products or len(products) != 1 or products[0].sku != sku:
-        raise OzonError("Public delivery page did not declare the requested SKU.")
-    return DeliveryEstimate(sku=sku, delivery=delivery_from_document(document))
+    if not isinstance(document, dict):
+        document = {}
+    url = document.get("url")
+    products = products_from_document(document) or []
+    matches = [product for product in products if product.sku == sku]
+    wrong_url = url and ((identity := product_link(url)) is None or identity[1] != sku)
+    if wrong_url or len(matches) != 1 or (require_single and len(products) != 1):
+        raise OzonError("Public product page did not declare the requested SKU.")
+    estimate = delivery_from_document(document, sku) if len(products) == 1 else DeliveryEstimate(sku=sku)
+    return matches[0], estimate
 
 
 def reviews_public(sku: str, limit: int, sort: str) -> Reviews:
