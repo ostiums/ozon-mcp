@@ -31,9 +31,13 @@ _PDP_WIDGETS = _PAGE_LAYOUT | {
 _ADDRESS_WIDGETS = _PAGE_LAYOUT | {"header", None}
 _DELIVERY_LABEL = re.compile(r"^(?:Доставим|Доставка)\b\s*[:–—-]?\s*", re.IGNORECASE)
 _ARRIVAL = re.compile(
-    rf"{DELIVERY_DATE.pattern}|(?:{RELATIVE_DAY}),\s*{CALENDAR_DATE}|с\s+{CALENDAR_DATE}\s+по\s+{CALENDAR_DATE}|"
-    rf"до\s+{CALENDAR_DATE}|{DAY_OF_MONTH}\s*[-–—]\s*{CALENDAR_DATE}|{CALENDAR_DATE}\s+или\s+позже|"
-    r"через\s+(?:\d+\s+)?(?:день|дня|дней|час|часа|часов|неделю|недели|недель)",
+    rf"{DELIVERY_DATE.pattern}"
+    rf"|(?:{RELATIVE_DAY}),\s*{CALENDAR_DATE}"
+    rf"|с\s+{CALENDAR_DATE}\s+по\s+{CALENDAR_DATE}"
+    rf"|до\s+{CALENDAR_DATE}"
+    rf"|{DAY_OF_MONTH}\s*[-–—]\s*{CALENDAR_DATE}"
+    rf"|{CALENDAR_DATE}\s+или\s+позже"
+    r"|через\s+(?:\d+\s+)?(?:день|дня|дней|час|часа|часов|неделю|недели|недель)",
     re.IGNORECASE,
 )
 
@@ -120,11 +124,15 @@ def _pickup_locations(widget: _Node) -> list[str]:
     for content in _widget_nodes(widget):
         if "data-content" not in content.attrs:
             continue
-        nodes = list(_widget_nodes(content))
-        if any(_has_class(n, "tsBodyControl400Small") and _text(n) == "Пункт Ozon •" for n in nodes):
-            locations.extend(
-                _text(n) for n in nodes if n.tag == "span" and _has_class(n, "tsBody400Small") and _text(n)
-            )
+        has_pickup_caption = False
+        addresses: list[str] = []
+        for node in _widget_nodes(content):
+            if _has_class(node, "tsBodyControl400Small") and _text(node) == "Пункт Ozon •":
+                has_pickup_caption = True
+            if node.tag == "span" and _has_class(node, "tsBody400Small") and (address := _text(node)):
+                addresses.append(address)
+        if has_pickup_caption:
+            locations.extend(addresses)
     return locations
 
 

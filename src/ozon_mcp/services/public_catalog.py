@@ -18,6 +18,8 @@ from ozon_mcp.parsing.public_storefront import (
 from ozon_mcp.settings import get_settings
 from ozon_mcp.utils.money import to_kopecks
 
+_PRODUCT_IDENTITY_ERROR = "Public product page did not declare the requested SKU."
+
 
 def public_storefront_enabled() -> bool:
     """True only when the operator selected the public page reader."""
@@ -60,7 +62,9 @@ def search_public(
 
 def product_public(sku: str) -> ProductCard:
     """The product page's own declared card. A different SKU is not returned."""
-    product, estimate = _product_and_delivery(sku, require_single=False)
+    product, estimate = _product_and_delivery(sku)
+    if estimate is None:
+        estimate = DeliveryEstimate(sku=sku)
     return ProductCard(
         title=product.title,
         sku=product.sku,
@@ -182,20 +186,26 @@ def _sort_key(tile: Tile, *, descending: bool) -> tuple[bool, int]:
 def delivery_public(sku: str) -> DeliveryEstimate:
     """Read only an explicit public delivery declaration for the requested SKU."""
     _, estimate = _product_and_delivery(sku)
+    if estimate is None:
+        raise OzonError(_PRODUCT_IDENTITY_ERROR)
     return estimate
 
 
-def _product_and_delivery(sku: str, *, require_single: bool = True) -> tuple[PublicProduct, DeliveryEstimate]:
+def _product_and_delivery(sku: str) -> tuple[PublicProduct, DeliveryEstimate | None]:
+    """A matching card may share a page. Delivery requires a single declared product."""
     document = get_session().read_public_page(f"/product/{sku}/")
     if not isinstance(document, dict):
         document = {}
     url = document.get("url")
     products = products_from_document(document) or []
     matches = [product for product in products if product.sku == sku]
-    wrong_url = url and ((identity := product_link(url)) is None or identity[1] != sku)
-    if wrong_url or len(matches) != 1 or (require_single and len(products) != 1):
-        raise OzonError("Public product page did not declare the requested SKU.")
-    estimate = delivery_from_document(document, sku) if len(products) == 1 else DeliveryEstimate(sku=sku)
+    if url:
+        identity = product_link(url)
+        if identity is None or identity[1] != sku:
+            raise OzonError(_PRODUCT_IDENTITY_ERROR)
+    if len(matches) != 1:
+        raise OzonError(_PRODUCT_IDENTITY_ERROR)
+    estimate = delivery_from_document(document, sku) if len(products) == 1 else None
     return matches[0], estimate
 
 
