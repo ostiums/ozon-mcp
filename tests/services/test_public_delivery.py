@@ -183,6 +183,7 @@ def test_mixed_product_list_cannot_supply_a_page_estimate(monkeypatch: pytest.Mo
         ("{}", "Примерск, улица Выдуманная, 42"),
         ('<span class="tsBody400Small">Примерск, Выдуманное ш., 107 к. 2</span>', "Примерск, Выдуманное ш., 107 к. 2"),
         ('<span class="tsBody400Small">Примерск, Берёзовая, 42</span>', "Примерск, Берёзовая, 42"),
+        ('<span class="tsBody400Small">Примерск, 1-я Выдуманная, 10</span>', "Примерск, 1-я Выдуманная, 10"),
         ('<p class="tsBodyControl400Small">Аккаунт</p>{}', None),
         ("<p>Аккаунт</p>{}", None),
         ("<button>{}</button>", None),
@@ -191,6 +192,7 @@ def test_mixed_product_list_cannot_supply_a_page_estimate(monkeypatch: pytest.Mo
         ('<span class="tsBody400Small">Выберите адрес доставки</span>', None),
         ('<span class="tsBody400Small">Укажите адрес</span>', None),
         ('<span class="tsBody400Small">Выберите: адрес доставки</span>', None),
+        ('<span class="tsBody400Small">Выберите адрес доставки, улица Примерная, 42</span>', None),
         ('<span class="tsBody400Small">Адрес не указан</span>', None),
         ('<span class="tsBody400Small">fixture-private-exact-path</span>', None),
     ],
@@ -205,3 +207,8 @@ def test_conflicting_courier_destinations(monkeypatch: pytest.MonkeyPatch) -> No
     markup = Path("tests/fixtures/public-product-courier-delivery.html").read_text(encoding="utf-8")
     other = markup.replace("Примерск, улица Выдуманная, 42", "Примерск, улица Несуществующая, 13")
     _check(markup + other, DATE, None, monkeypatch)
+
+
+def test_pickup_caption_cannot_turn_an_instruction_into_an_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    markup = FIXTURE.read_text(encoding="utf-8").replace(LOCATION, "Выберите: адрес доставки, улица Примерная, 42")
+    _check(markup, DATE, None, monkeypatch)

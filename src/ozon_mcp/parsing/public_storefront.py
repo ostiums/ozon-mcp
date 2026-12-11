@@ -26,10 +26,15 @@ _STREET_TYPE: Final = (
     r"|бульвар|бул\.|б-р|проезд|пр-д|набережная|наб\.|тупик|туп\.)"
 )
 _PLACE_NAME: Final = r"[А-ЯЁа-яё][А-ЯЁа-яё .-]*"
+_STREET_NAME: Final = rf"(?:[0-9]+-[А-ЯЁа-яё]+\s+)?{_PLACE_NAME}"
+ADDRESS_PROMPT_PATTERN: Final = (
+    r"^(?:выберите|выбрать|укажите|указать|введите|ввести|добавьте|добавить|уточните|уточнить"
+    r"|адрес\s+(?:доставки|не указан))(?:[\s,:.!?–—-]|$)"
+)
 COURIER_ADDRESS_PATTERN: Final = (
     rf"^(?:{_PLACE_NAME},\s*)*(?:"
     rf"(?:{_STREET_TYPE}\s+[^,:\r\n]+|[^,:\r\n]+\s+{_STREET_TYPE})(?:\s*,\s*|\s+)"
-    rf"|{_PLACE_NAME},\s*{_PLACE_NAME},\s*)"
+    rf"|{_PLACE_NAME},\s*{_STREET_NAME},\s*)"
     r"(?:дом\s+|д\.\s*)?[0-9]+[А-ЯЁа-яёA-Za-z]?(?:/[0-9]+[А-ЯЁа-яёA-Za-z]?)?"
     r"(?:\s*(?:корпус|корп\.?|к\.?|строение|стр\.?)\s*[0-9]+[А-ЯЁа-яёA-Za-z]?)*$"
 )
@@ -131,6 +136,7 @@ PUBLIC_PAGE_READER = """() => {
     const caption = '.tsBodyControl400Small';
     const addressField = 'span.tsBody400Small';
     const courierAddress = new RegExp(COURIER_ADDRESS_REGEXP, 'iu');
+    const addressPrompt = new RegExp(ADDRESS_PROMPT_REGEXP, 'iu');
     const selector = [
       '[data-widget="webDelivery"]',
       '[data-widget="webAddToCart"] button > div:has(> span.tsCompact400Small)',
@@ -151,6 +157,7 @@ PUBLIC_PAGE_READER = """() => {
         const isPickup = captions.length && captions.every(node =>
           block.contains(node.closest('button')) && fieldText(visibleTextNodes(node, owner)) === 'Пункт Ozon •');
         const value = fieldText(textNodes);
+        if (field.matches(addressField) && addressPrompt.test(value)) continue;
         if (!isPickup && (
           captions.length || !field.matches('div[data-content] > div > div > ' + addressField) ||
           !courierAddress.test(value) || [...block.querySelectorAll('button')].some(inBlock) ||
@@ -171,7 +178,9 @@ PUBLIC_PAGE_READER = """() => {
   );
   return { title: document.title || "", url: location.href, documentEpoch: performance.timeOrigin,
            jsonLd, microdata, reviewLinks, widgetStates, deliveryHtml: delivery.innerHTML, html: visible.innerHTML };
-}""".replace("COURIER_ADDRESS_REGEXP", json.dumps(COURIER_ADDRESS_PATTERN))
+}""".replace("COURIER_ADDRESS_REGEXP", json.dumps(COURIER_ADDRESS_PATTERN)).replace(
+    "ADDRESS_PROMPT_REGEXP", json.dumps(ADDRESS_PROMPT_PATTERN)
+)
 
 # Owned-page state at a tile deadline. No markup, URL, cookies, or storage.
 DEADLINE_VISIBILITY: Final = """() => ({

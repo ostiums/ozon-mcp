@@ -10,9 +10,11 @@ from ozon_mcp.services import public_catalog
 FIXTURE = Path("tests/fixtures/public-product-delivery.html")
 
 
-@pytest.mark.parametrize("cutoff_tag", [None, "div", "p", "span"])
+@pytest.mark.parametrize(
+    ("cutoff_tag", "pickup_prompt"), [(None, False), ("div", False), ("p", False), ("span", False), (None, True)]
+)
 def test_fixed_snapshot_keeps_only_visible_delivery_fields(
-    monkeypatch: pytest.MonkeyPatch, cutoff_tag: str | None
+    monkeypatch: pytest.MonkeyPatch, cutoff_tag: str | None, *, pickup_prompt: bool
 ) -> None:
     markup = FIXTURE.read_text(encoding="utf-8").replace("data-addressbookbar", 'data-account="fixture-private-header"')
     markup = markup.replace(
@@ -32,6 +34,8 @@ def test_fixed_snapshot_keeps_only_visible_delivery_fields(
         'Пример... дом 1</span><div data-widget="anotherWidget">'
         '<span class="tsBody400Small">fixture-private-nested</span></div>',
     )
+    if pickup_prompt:
+        markup = markup.replace("Пример... дом 1", "Выберите: адрес доставки, улица Примерная, 42")
     if cutoff_tag:
         markup = markup.replace(
             '<div><span class="tsCompact400Small">Доставим послезавтра</span></div>',
@@ -50,8 +54,10 @@ def test_fixed_snapshot_keeps_only_visible_delivery_fields(
     session.read_public_page.return_value = document
     monkeypatch.setattr(public_catalog, "get_session", lambda: session)
     estimate = public_catalog.delivery_public("185618681")
+    if pickup_prompt:
+        assert "Выберите" not in document["deliveryHtml"]
     assert estimate.delivery == (None if cutoff_tag else "Доставим послезавтра")
-    assert (estimate.address, estimate.source) == ("Пример... дом 1", None)
+    assert (estimate.address, estimate.source) == (None if pickup_prompt else "Пример... дом 1", None)
 
 
 @pytest.mark.parametrize(
@@ -60,8 +66,10 @@ def test_fixed_snapshot_keeps_only_visible_delivery_fields(
         ("Примерск, улица Выдуманная, 42", "Примерск, улица Выдуманная, 42"),
         ("Примерск, Выдуманное ш., 107 к. 2", "Примерск, Выдуманное ш., 107 к. 2"),
         ("Примерск, Берёзовая, 42", "Примерск, Берёзовая, 42"),
+        ("Примерск, 1-я Выдуманная, 10", "Примерск, 1-я Выдуманная, 10"),
         ("Выберите адрес доставки", None),
         ("Выберите: адрес доставки", None),
+        ("Выберите адрес доставки, улица Примерная, 42", None),
         ("Адрес не указан", None),
         ("fixture-private-exact-path", None),
     ],
