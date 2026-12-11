@@ -112,6 +112,42 @@ class FakePage:
         return sample
 
 
+@pytest.mark.parametrize(("first_snapshot_time", "expected_finish"), [(1.0, 10.0), (39.5, 39.5)])
+def test_optional_purchase_wait_respects_both_deadlines(first_snapshot_time: float, expected_finish: float) -> None:
+    clock = old.Clock()
+    page = FakePage(clock, PRODUCT)
+    original = page.evaluate
+
+    async def evaluate(script: Any) -> Any:
+        data = await original(script)
+        if script == READINESS:
+            data.update(product_ready=True, pending_purchase=True, delivery_token=81732)
+        if script == PUBLIC_PAGE_READER:
+            if clock.now >= 39.5:
+                raise TimeoutError
+            if page.calls.count("snapshot") == 1:
+                clock.now = first_snapshot_time
+            data["html"] = HEADING
+            data["deliveryHtml"] = '<div data-widget="webDelivery">Уточняем срок</div>'
+        return data
+
+    page.evaluate = evaluate
+    data = asyncio.run(
+        read_owned_public(
+            page,
+            PRODUCT,
+            deadline=40,
+            total_ms=40000,
+            check_title=lambda _: None,
+            clock=clock,
+            sleep=clock.sleep,
+        )
+    )
+    assert data["html"] == HEADING
+    assert clock.now == pytest.approx(expected_finish)
+    assert page.calls.count("snapshot") <= 2
+
+
 class Redirects(unittest.IsolatedAsyncioTestCase):
     async def read(self, page: Any, clock: Any, total: Any = 40000) -> Any:
         return await read_owned_public(

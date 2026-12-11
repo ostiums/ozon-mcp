@@ -442,9 +442,10 @@ calculation requires explicit per-serving protein **and** serving grams. The
 string records its basis. Pack weight divided by serving count is never used.
 Public search returns each tile's delivery badge in `delivery`, for example
 «Завтра» or «19 ноября». Both `product_details` and `delivery_estimate` read
-`delivery` and `address` from the same product page. The estimate can appear
-under «В корзину». The address can be a shortened pickup-point label, exactly
-as displayed. Missing or conflicting values are null.
+`delivery` and `address` from the same product page. The date can appear
+under «В корзину» or «В корзине» a few seconds after the button loads.
+The address is the courier address or pickup point shown in the destination
+bar, including any truncation. Missing or conflicting values are null.
 
 Public catalog mode still supports the connector's existing account operations.
 They use same-origin requests in the owned authenticated browser, after ensuring

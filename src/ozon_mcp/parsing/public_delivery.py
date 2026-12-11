@@ -1,10 +1,11 @@
-"""Public product delivery declarations and the storefront's displayed pickup point."""
+"""Public product delivery declarations and the storefront's displayed destination."""
 
 import re
 from collections.abc import Iterator, Sequence
 from typing import Any
 
 from ozon_mcp.models.catalog import DeliveryEstimate
+from ozon_mcp.parsing.public_storefront import ADDRESS_PROMPT_PATTERN, COURIER_ADDRESS_PATTERN
 from ozon_mcp.parsing.visible_cards import (
     CALENDAR_DATE,
     DAY_OF_MONTH,
@@ -14,12 +15,11 @@ from ozon_mcp.parsing.visible_cards import (
     _Node,
     _one,
     _parse,
-    _text,
     _walk,
 )
 
 _PAGE_LAYOUT = {"blockVertical", "wallpaper", "container", "row", "column"}
-_PDP_WIDGETS = _PAGE_LAYOUT | {
+PDP_LAYOUT_WIDGETS = _PAGE_LAYOUT | {
     "webProductMini",
     "webPdpGrid",
     "webProductMainWidget",
@@ -29,6 +29,8 @@ _PDP_WIDGETS = _PAGE_LAYOUT | {
     None,
 }
 _ADDRESS_WIDGETS = _PAGE_LAYOUT | {"header", None}
+_COURIER_ADDRESS = re.compile(COURIER_ADDRESS_PATTERN, re.IGNORECASE)
+_ADDRESS_PROMPT = re.compile(ADDRESS_PROMPT_PATTERN, re.IGNORECASE)
 _DELIVERY_LABEL = re.compile(r"^(?:Доставим|Доставка)\b\s*[:–—-]?\s*", re.IGNORECASE)
 _ARRIVAL = re.compile(
     rf"{DELIVERY_DATE.pattern}"
@@ -96,9 +98,9 @@ def _widget_nodes(node: _Node) -> Iterator[_Node]:
             yield from _widget_nodes(child)
 
 
-def _subline_text(node: _Node) -> str:
+def _widget_text(node: _Node) -> str:
     parts = (
-        child.strip() if isinstance(child, str) else _subline_text(child)
+        child.strip() if isinstance(child, str) else _widget_text(child)
         for child in node.children
         if isinstance(child, str) or "data-widget" not in child.attrs
     )
@@ -107,7 +109,7 @@ def _subline_text(node: _Node) -> str:
 
 def _button_dates(widget: _Node) -> list[str]:
     return [
-        _subline_text(row)
+        _widget_text(row)
         for row in _widget_nodes(widget)
         if row.tag == "div"
         and row.parent is not None
@@ -128,20 +130,32 @@ def _unique_arrival(lines: list[str | None]) -> str | None:
     return next(iter(declarations.values())) if len(declarations) == 1 else None
 
 
-def _pickup_locations(widget: _Node) -> list[str]:
+def _destination_locations(widget: _Node) -> list[str]:
     locations: list[str] = []
     for content in _widget_nodes(widget):
         if "data-content" not in content.attrs:
             continue
-        has_pickup_caption = False
-        addresses: list[str] = []
-        for node in _widget_nodes(content):
-            if _has_class(node, "tsBodyControl400Small") and _text(node) == "Пункт Ozon •":
-                has_pickup_caption = True
-            if node.tag == "span" and _has_class(node, "tsBody400Small") and (address := _text(node)):
-                addresses.append(address)
-        if has_pickup_caption:
-            locations.extend(addresses)
+        nodes = [
+            node
+            for node in _widget_nodes(content)
+            if next((parent for parent in _ancestors(node) if "data-content" in parent.attrs), None) is content
+        ]
+        captions = [_widget_text(node) for node in nodes if _has_class(node, "tsBodyControl400Small")]
+        if any(caption != "Пункт Ozon •" for caption in captions):
+            continue
+        courier_value = None
+        if not captions and content.tag == "div" and not any(node.tag == "button" for node in nodes):
+            courier_value = _widget_text(content)
+        for node in nodes:
+            if node.tag != "span" or not _has_class(node, "tsBody400Small"):
+                continue
+            address = _widget_text(node)
+            if not address or _ADDRESS_PROMPT.match(address):
+                continue
+            parents = list(_ancestors(node))[:3]
+            courier_path = [parent.tag for parent in parents] == ["div", "div", "div"] and parents[2] is content
+            if captions or (courier_path and courier_value == address and _COURIER_ADDRESS.fullmatch(address)):
+                locations.append(address)
     return locations
 
 
@@ -153,9 +167,9 @@ def delivery_from_document(document: dict[str, Any], sku: str) -> DeliveryEstima
     for widget in _walk(root):
         name = widget.attrs.get("data-widget")
         if name == "addressBookBarWeb" and _in_layout(widget, _ADDRESS_WIDGETS):
-            locations.extend(_pickup_locations(widget))
-        elif name == "webAddToCart" and _in_layout(widget, _PDP_WIDGETS):
+            locations.extend(_destination_locations(widget))
+        elif name == "webAddToCart" and _in_layout(widget, PDP_LAYOUT_WIDGETS):
             dates.extend(_button_dates(widget))
-        elif name == "webDelivery" and _in_layout(widget, _PDP_WIDGETS):
+        elif name == "webDelivery" and _in_layout(widget, PDP_LAYOUT_WIDGETS):
             dates.extend(_delivery_lines(widget))
     return DeliveryEstimate(sku=sku, delivery=_unique_arrival(dates), address=_one(locations))

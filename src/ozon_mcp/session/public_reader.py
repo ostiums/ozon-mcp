@@ -17,6 +17,7 @@ from urllib.parse import unquote, urlsplit
 from playwright.async_api import Error as PlaywrightError, Page
 
 from ozon_mcp.errors import OzonError, RateLimitedError, UpstreamError
+from ozon_mcp.parsing.public_delivery import PDP_LAYOUT_WIDGETS, delivery_from_document
 from ozon_mcp.parsing.public_reviews import NO_REVIEWS_SUBTITLE, NO_REVIEWS_TITLE, review_link, review_urls_match
 from ozon_mcp.parsing.public_storefront import (
     PUBLIC_PAGE_READER,
@@ -72,14 +73,51 @@ def matches_public_url(actual: str, requested: str) -> bool:
     }
 
 
-# The normal loop asks only whether the known grid/title exists. Expensive
-# structural diagnostics are a separate script, called once ONLY on failure.
+# Readiness uses visible fields and review declarations. Structural diagnostics
+# run separately, once on failure.
 READINESS = (
     """() => {
  const visible = n => !!n && n.getClientRects().length > 0 &&
      getComputedStyle(n).visibility !== 'hidden' && getComputedStyle(n).display !== 'none';
  const tiles = [...document.querySelectorAll(TITLE)].some(visible);
  const product = [...document.querySelectorAll(PRODUCT)].some(visible);
+ const purchaseState = () => {
+     let pending_purchase = false, delivery_token = 2166136261;
+     const layout = new Set(PDP_LAYOUT);
+     for (const widget of document.querySelectorAll('[data-widget="webAddToCart"],[data-widget="webDelivery"]')) {
+         if (widget.closest('aside,article,header,.tile-root')) continue;
+         let parent = widget.parentElement?.closest('[data-widget]');
+         while (parent && layout.has(parent.dataset.widget)) parent = parent.parentElement?.closest('[data-widget]');
+         if (parent) continue;
+         const owned = node => visible(node) && node.closest('[data-widget]') === widget &&
+             !node.closest('[hidden],[aria-hidden="true"],.tile-root,aside,article,header');
+         // Compare only visible, widget-owned delivery text without returning it to the caller.
+         const trackText = field => {
+             const walker = document.createTreeWalker(field, NodeFilter.SHOW_TEXT);
+             while (walker.nextNode()) {
+                 const node = walker.currentNode;
+                 const text = node.textContent.trim();
+                 if (!text || !owned(node.parentElement)) continue;
+                 for (let i = 0; i < text.length; i++) {
+                     delivery_token = Math.imul(delivery_token ^ text.charCodeAt(i), 16777619);
+                 }
+                 delivery_token = Math.imul(delivery_token, 16777619);
+             }
+         };
+         if (widget.dataset.widget === 'webDelivery') {
+             trackText(widget);
+             continue;
+         }
+         for (const button of widget.querySelectorAll('button')) {
+             if (!owned(button)) continue;
+             const rows = [...button.querySelectorAll(':scope > div > span')].filter(owned);
+             const sublines = rows.filter(n => n.matches('.tsCompact400Small') && n.innerText.trim());
+             if (sublines.length) sublines.forEach(n => trackText(n.parentElement));
+             else if (rows.some(n => ['В корзину', 'В корзине'].includes(n.innerText.trim()))) pending_purchase = true;
+         }
+     }
+     return {pending_purchase, delivery_token};
+ };
  const reviewSchema = node => {
      if (!node || typeof node !== 'object') return false;
      if (Array.isArray(node)) return node.some(reviewSchema);
@@ -117,8 +155,10 @@ READINESS = (
  const empty = !tiles && !product && [...document.querySelectorAll('h1,h2,h3,p,span')].some(n =>
      visible(n) && EMPTY.some(phrase => (n.textContent || '').trim().toLowerCase() === phrase));
  return {title: document.title || '', url: location.href, documentEpoch: performance.timeOrigin,
+     ...(product ? purchaseState() : {}),
      tile_ready: tiles, product_ready: product, review_ready: reviews, explicit_empty: empty};
 }"""
+    .replace("PDP_LAYOUT", json.dumps(sorted(name for name in PDP_LAYOUT_WIDGETS if name)))
     .replace("NO_REVIEWS_TITLE", json.dumps(NO_REVIEWS_TITLE))
     .replace("NO_REVIEWS_SUBTITLE", json.dumps(NO_REVIEWS_SUBTITLE))
     .replace("TITLE", json.dumps(PUBLIC_TILE_SELECTOR))
@@ -262,6 +302,43 @@ class _PublicRead:
             return ""
         return ""
 
+    async def settle_purchase(
+        self, data: dict[str, Any], identity: tuple[Any, Any], readiness_deadline: float
+    ) -> dict[str, Any] | None:
+        product = product_link(self.url)
+        now = self.clock()
+        if (
+            now >= readiness_deadline
+            or not product
+            or review_link(self.url)
+            or delivery_from_document(data, product[1]).delivery
+        ):
+            return data
+        until = min(now + 9.0, readiness_deadline)
+        while self.clock() < until:
+            await self.sleep(min(0.15, until - self.clock()))
+            try:
+                async with asyncio.timeout(max(0, until - self.clock())):
+                    current = await _evaluate_document(self.page, READINESS)
+            except TimeoutError:
+                break  # The subline is optional. The snapshot still has its reserved time.
+            if current is None or (current.get("url"), current.get("documentEpoch")) != identity:
+                return None
+            previous_token = self.sample.get("delivery_token")
+            self.sample = current
+            if not self.readable():
+                return None
+            if not current.get("pending_purchase"):
+                break
+            # A second purchase button or delivery widget may declare a date first.
+            if current.get("delivery_token") != previous_token:
+                updated = await self.snapshot(identity)
+                if updated is None or delivery_from_document(updated, product[1]).delivery:
+                    return updated
+                if self.clock() >= until:
+                    return updated
+        return await self.snapshot(identity)
+
     async def run(self, readiness_deadline: float) -> dict[str, Any] | None:
         async with asyncio.timeout(max(0, readiness_deadline - self.clock())):
             await self.page.bring_to_front()
@@ -288,6 +365,8 @@ class _PublicRead:
                 ready_since = (ready_since if ready_since is not None else self.clock()) if self.readable() else None
                 if ready_since is not None and self.clock() - ready_since >= 0.3:
                     data = await self.snapshot(identity)
+                    if data is not None and current.get("pending_purchase"):
+                        data = await self.settle_purchase(data, identity, readiness_deadline)
                     if data is not None:
                         return data
                     ready_since = None
@@ -305,7 +384,7 @@ async def read_owned_public(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> dict[str, Any]:
-    """One owned document; short settle, immediate snapshot, failure-only probe."""
+    """Read one owned document within its shared navigation, readiness and snapshot budget."""
     state = _PublicRead(page, url, deadline, total_ms, check_title, clock, sleep)
     readiness_deadline, probe_deadline = read_deadlines(deadline, total_ms)
     failed = False

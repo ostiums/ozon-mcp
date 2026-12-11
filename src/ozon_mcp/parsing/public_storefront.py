@@ -21,6 +21,23 @@ _PRODUCT_URL: Final = re.compile(r"/product/(?:[a-z0-9-]*-)?(\d{6,})/?$")
 _ORIGIN = "https://www.ozon.ru"
 _SNAPSHOT_RESERVE_MS: Final = 3_000
 _QUERY_KEY: Final = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,40}$")
+_STREET_TYPE: Final = (
+    r"(?:улица|ул\.|шоссе|ш\.|проспект|пр-т|пр-кт|просп\.|переулок|пер\.|площадь|пл\."
+    r"|бульвар|бул\.|б-р|проезд|пр-д|набережная|наб\.|тупик|туп\.)"
+)
+_PLACE_NAME: Final = r"[А-ЯЁа-яё][А-ЯЁа-яё .-]*"
+_STREET_NAME: Final = rf"(?:[0-9]+-[А-ЯЁа-яё]+\s+)?{_PLACE_NAME}"
+ADDRESS_PROMPT_PATTERN: Final = (
+    r"^(?:выберите|выбрать|укажите|указать|введите|ввести|добавьте|добавить|уточните|уточнить"
+    r"|адрес\s+(?:доставки|не указан))(?:[\s,:.!?–—-]|$)"
+)
+COURIER_ADDRESS_PATTERN: Final = (
+    rf"^(?:{_PLACE_NAME},\s*)*(?:"
+    rf"(?:{_STREET_TYPE}\s+[^,:\r\n]+|[^,:\r\n]+\s+{_STREET_TYPE})(?:\s*,\s*|\s+)"
+    rf"|{_PLACE_NAME},\s*{_STREET_NAME},\s*)"
+    r"(?:дом\s+|д\.\s*)?[0-9]+[А-ЯЁа-яёA-Za-z]?(?:/[0-9]+[А-ЯЁа-яёA-Za-z]?)?"
+    r"(?:\s*(?:корпус|корп\.?|к\.?|строение|стр\.?)\s*[0-9]+[А-ЯЁа-яёA-Za-z]?)*$"
+)
 _URL_CLASSES: Final = frozenset({
     "about:blank",
     "ozon-search",
@@ -84,7 +101,7 @@ PUBLIC_PAGE_READER = """() => {
     if (!copy.hidden) visible.appendChild(copy);
   }
   // Keep the text and its widget ancestry so the parser can identify the product
-  // and pickup point without collecting header or purchase-control attributes.
+  // and destination without collecting header or purchase-control attributes.
   const delivery = document.implementation.createHTMLDocument().createElement('div');
   if (productPage) {
     const copies = new Map([[document.body, delivery]]);
@@ -104,28 +121,49 @@ PUBLIC_PAGE_READER = """() => {
     const isVisible = node =>
       !node.closest('script, style, noscript, template, iframe, [hidden], [aria-hidden="true"]') &&
       node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
-    const caption = '[data-widget="addressBookBarWeb"] [data-content] button .tsBodyControl400Small';
-    const pickupBlocks = new Set([...document.body.querySelectorAll(caption)]
-      .filter(node => node.closest('[data-widget]').dataset.widget === 'addressBookBarWeb' &&
-                      isVisible(node) && node.innerText.trim() === 'Пункт Ozon •')
-      .map(node => node.closest('[data-content]')));
-    const selector = [
-      '[data-widget="webDelivery"]',
-      '[data-widget="webAddToCart"] button > div:has(> span.tsCompact400Small)',
-      caption,
-      '[data-widget="addressBookBarWeb"] [data-content] span.tsBody400Small'
-    ].join(',');
-    for (const field of document.body.querySelectorAll(selector)) {
-      if (field.parentElement.closest(selector)) continue;
-      const owner = field.closest('[data-widget]');
-      const addressBook = field.closest('[data-widget="addressBookBarWeb"]');
-      if (addressBook && (owner !== addressBook || !pickupBlocks.has(field.closest('[data-content]')))) continue;
+    function visibleTextNodes(field, owner) {
+      const nodes = [];
       const walker = document.createTreeWalker(field, NodeFilter.SHOW_TEXT);
       while (walker.nextNode()) {
         const node = walker.currentNode.parentElement;
         if (!isVisible(node) || node.closest('[data-widget]') !== owner) continue;
-        if (walker.currentNode.textContent.trim()) deliveryPath(node).append(walker.currentNode.textContent);
+        if (walker.currentNode.textContent.trim()) nodes.push(walker.currentNode);
       }
+      return nodes;
+    }
+    const fieldText = nodes => nodes.map(node => node.textContent.trim()).join(' ');
+    const addressBookSelector = '[data-widget="addressBookBarWeb"]';
+    const caption = '.tsBodyControl400Small';
+    const addressField = 'span.tsBody400Small';
+    const courierAddress = new RegExp(COURIER_ADDRESS_REGEXP, 'iu');
+    const addressPrompt = new RegExp(ADDRESS_PROMPT_REGEXP, 'iu');
+    function isDestinationField(field, owner, value) {
+      const block = field.closest('[data-content]');
+      if (!owner.matches(addressBookSelector) || !block || block.closest('[data-widget]') !== owner) return false;
+      if (field.matches(addressField) && addressPrompt.test(value)) return false;
+      const inBlock = node => node.closest('[data-widget]') === owner &&
+                              node.closest('[data-content]') === block && isVisible(node);
+      const captions = [...block.querySelectorAll(caption)].filter(inBlock);
+      if (captions.length) {
+        return captions.every(node => block.contains(node.closest('button')) &&
+                              fieldText(visibleTextNodes(node, owner)) === 'Пункт Ozon •');
+      }
+      return field.matches('div[data-content] > div > div > ' + addressField) && courierAddress.test(value) &&
+             ![...block.querySelectorAll('button')].some(inBlock) &&
+             fieldText(visibleTextNodes(block, owner)) === value;
+    }
+    const selector = [
+      '[data-widget="webDelivery"]',
+      '[data-widget="webAddToCart"] button > div:has(> span.tsCompact400Small)',
+      addressBookSelector + ' [data-content] ' + caption,
+      addressBookSelector + ' [data-content] ' + addressField
+    ].join(',');
+    for (const field of document.body.querySelectorAll(selector)) {
+      if (field.parentElement.closest(selector)) continue;
+      const owner = field.closest('[data-widget]');
+      const textNodes = visibleTextNodes(field, owner);
+      if (field.closest(addressBookSelector) && !isDestinationField(field, owner, fieldText(textNodes))) continue;
+      for (const node of textNodes) deliveryPath(node.parentElement).append(node.textContent);
     }
   }
   const reviewLinks = [...document.querySelectorAll('a[rel~="next"], link[rel~="next"]')]
@@ -139,7 +177,9 @@ PUBLIC_PAGE_READER = """() => {
   );
   return { title: document.title || "", url: location.href, documentEpoch: performance.timeOrigin,
            jsonLd, microdata, reviewLinks, widgetStates, deliveryHtml: delivery.innerHTML, html: visible.innerHTML };
-}"""
+}""".replace("COURIER_ADDRESS_REGEXP", json.dumps(COURIER_ADDRESS_PATTERN)).replace(
+    "ADDRESS_PROMPT_REGEXP", json.dumps(ADDRESS_PROMPT_PATTERN)
+)
 
 # Owned-page state at a tile deadline. No markup, URL, cookies, or storage.
 DEADLINE_VISIBILITY: Final = """() => ({
