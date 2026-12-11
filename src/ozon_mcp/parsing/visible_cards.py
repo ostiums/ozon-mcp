@@ -28,8 +28,9 @@ _VOID_TAGS: Final = frozenset({"area", "br", "col", "embed", "hr", "img", "input
 _TITLE_CLASS: Final = "tsBody500Medium"
 _PRICE_CLASS: Final = "tsHeadline500Medium"
 RELATIVE_DAY: Final = r"сегодня|завтра|послезавтра"
+DAY_OF_MONTH: Final = r"(?:[1-9]|[12][0-9]|3[01])"
 CALENDAR_DATE: Final = (
-    r"(?:[1-9]|[12][0-9]|3[01])\s+(?:января|февраля|марта|апреля|мая|июня|июля|"
+    rf"{DAY_OF_MONTH}\s+(?:января|февраля|марта|апреля|мая|июня|июля|"
     r"августа|сентября|октября|ноября|декабря)"
 )
 DELIVERY_DATE: Final = re.compile(

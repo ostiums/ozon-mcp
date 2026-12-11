@@ -1,12 +1,13 @@
 """Public product delivery declarations and the storefront's displayed pickup point."""
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 from ozon_mcp.models.catalog import DeliveryEstimate
 from ozon_mcp.parsing.visible_cards import (
     CALENDAR_DATE,
+    DAY_OF_MONTH,
     DELIVERY_DATE,
     RELATIVE_DAY,
     _has_class,
@@ -28,9 +29,10 @@ _PDP_WIDGETS = _PAGE_LAYOUT | {
     None,
 }
 _ADDRESS_WIDGETS = _PAGE_LAYOUT | {"header", None}
-_DELIVERY_LABEL = re.compile(r"^(?:Доставим|Доставка)\b\s*", re.IGNORECASE)
+_DELIVERY_LABEL = re.compile(r"^(?:Доставим|Доставка)\b\s*[:–—-]?\s*", re.IGNORECASE)
 _ARRIVAL = re.compile(
     rf"{DELIVERY_DATE.pattern}|(?:{RELATIVE_DAY}),\s*{CALENDAR_DATE}|с\s+{CALENDAR_DATE}\s+по\s+{CALENDAR_DATE}|"
+    rf"до\s+{CALENDAR_DATE}|{DAY_OF_MONTH}\s*[-–—]\s*{CALENDAR_DATE}|{CALENDAR_DATE}\s+или\s+позже|"
     r"через\s+(?:\d+\s+)?(?:день|дня|дней|час|часа|часов|неделю|недели|недель)",
     re.IGNORECASE,
 )
@@ -58,7 +60,7 @@ def _arrival_value(text: str) -> str | None:
     return value.casefold() if _ARRIVAL.fullmatch(value) else None
 
 
-def _delivery_lines(node: _Node) -> list[str]:
+def _delivery_lines(node: _Node) -> Sequence[str | None]:
     parts: list[str] = []
     has_direct_text = False
     for child in node.children:
@@ -66,7 +68,10 @@ def _delivery_lines(node: _Node) -> list[str]:
             parts.append(child.strip())
             has_direct_text = True
         elif "data-widget" not in child.attrs:
-            parts.extend(_delivery_lines(child))
+            for line in _delivery_lines(child):
+                if line is None:
+                    return [None]
+                parts.append(line)
     text = " ".join(parts)
     if len(parts) <= 1:
         return parts
@@ -75,6 +80,8 @@ def _delivery_lines(node: _Node) -> list[str]:
     if all(_arrival_value(line) or _DELIVERY_LABEL.match(line) for line in parts):
         return parts
     # Beside unrelated copy, a bare date could belong to that copy (e.g. an order cutoff).
+    if any(_arrival_value(line) and not _DELIVERY_LABEL.match(line) for line in parts):
+        return [None]
     return [line for line in parts if _DELIVERY_LABEL.match(line)]
 
 
@@ -85,20 +92,22 @@ def _widget_nodes(node: _Node) -> Iterator[_Node]:
             yield from _widget_nodes(child)
 
 
-def _button_dates(widget: _Node) -> list[str]:
+def _button_dates(widget: _Node) -> list[str | None]:
     return [
         line
         for button in _widget_nodes(widget)
         if button.tag == "button"
         for span in _widget_nodes(button)
         if span.tag == "span" and _has_class(span, "tsCompact400Small")
-        for line in _delivery_lines(span)
+        for line in _delivery_lines(span.parent if span.parent and span.parent.tag == "div" else span)
     ]
 
 
-def _unique_arrival(lines: list[str]) -> str | None:
+def _unique_arrival(lines: list[str | None]) -> str | None:
     declarations: dict[str, str] = {}
     for line in lines:
+        if line is None:
+            return None
         if value := _arrival_value(line):
             declarations.setdefault(value, line)
         elif _DELIVERY_LABEL.match(line):
@@ -122,7 +131,7 @@ def _pickup_locations(widget: _Node) -> list[str]:
 def delivery_from_document(document: dict[str, Any], sku: str) -> DeliveryEstimate:
     """Each field requires one distinct declaration for the validated product."""
     root = _parse(document.get("deliveryHtml", document.get("html")) or "")
-    dates: list[str] = []
+    dates: list[str | None] = []
     locations: list[str] = []
     for widget in _walk(root):
         name = widget.attrs.get("data-widget")

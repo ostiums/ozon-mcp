@@ -84,6 +84,12 @@ def test_observed_date_and_displayed_location(cart: str, date: str, monkeypatch:
             "Доставим с 24 декабря по 26 декабря",
         ),
         ('<div data-widget="webDelivery"><p>Доставка</p><p>Завтра</p></div>', "Доставка Завтра"),
+        ('<div data-widget="webDelivery"><p>В пункт выдачи</p><p>Завтра</p><p>Доставка послезавтра</p></div>', None),
+        ('<div data-widget="webDelivery">Доставка: завтра</div>', "Доставка: завтра"),
+        ('<div data-widget="webDelivery">Доставим — завтра</div>', "Доставим — завтра"),
+        ('<div data-widget="webDelivery">Доставка до 24 декабря</div>', "Доставка до 24 декабря"),
+        ('<div data-widget="webDelivery">Доставим 24–26 декабря</div>', "Доставим 24–26 декабря"),
+        ('<div data-widget="webDelivery">Доставим 24 декабря или позже</div>', "Доставим 24 декабря или позже"),
         ("", None),
     ],
 )
@@ -121,6 +127,10 @@ def test_only_current_product_and_selected_location(monkeypatch: pytest.MonkeyPa
     _check(markup + distractions, DATE, LOCATION, monkeypatch)
     _check(markup.replace("Пункт Ozon •", "Аккаунт") + distractions, DATE, None, monkeypatch)
     _check(markup.replace(DATE, "Бонусы за покупку") + distractions, None, LOCATION, monkeypatch)
+    cutoff = markup.replace(
+        f'<span class="tsCompact400Small">{DATE}', 'Закажите до <span class="tsCompact400Small">24 декабря'
+    )
+    _check(cutoff, None, LOCATION, monkeypatch)
 
 
 def test_schema_only_product_with_delivery(monkeypatch: pytest.MonkeyPatch) -> None:

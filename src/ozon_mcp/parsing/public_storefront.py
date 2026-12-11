@@ -101,20 +101,30 @@ PUBLIC_PAGE_READER = """() => {
       copies.set(node, copy);
       return copy;
     }
-    const fields = [
+    const isVisible = node =>
+      !node.closest('script, style, noscript, template, iframe, [hidden], [aria-hidden="true"]') &&
+      node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
+    const caption = '[data-widget="addressBookBarWeb"] [data-content] button .tsBodyControl400Small';
+    const pickupBlocks = new Set([...document.body.querySelectorAll(caption)]
+      .filter(node => node.closest('[data-widget]').dataset.widget === 'addressBookBarWeb' &&
+                      isVisible(node) && node.innerText.trim() === 'Пункт Ozon •')
+      .map(node => node.closest('[data-content]')));
+    const selector = [
       '[data-widget="webDelivery"]',
+      '[data-widget="webAddToCart"] button div:has(> span.tsCompact400Small)',
       '[data-widget="webAddToCart"] button span.tsCompact400Small',
-      '[data-widget="addressBookBarWeb"] [data-content] button .tsBodyControl400Small',
+      caption,
       '[data-widget="addressBookBarWeb"] [data-content] span.tsBody400Small'
-    ];
-    const selector = fields.join(',');
+    ].join(',');
     for (const field of document.body.querySelectorAll(selector)) {
       if (field.parentElement.closest(selector)) continue;
+      const owner = field.closest('[data-widget]');
+      const addressBook = field.closest('[data-widget="addressBookBarWeb"]');
+      if (addressBook && (owner !== addressBook || !pickupBlocks.has(field.closest('[data-content]')))) continue;
       const walker = document.createTreeWalker(field, NodeFilter.SHOW_TEXT);
       while (walker.nextNode()) {
         const node = walker.currentNode.parentElement;
-        if (node.closest('script, style, noscript, template, iframe, [hidden], [aria-hidden="true"]') ||
-            !node.getClientRects().length || getComputedStyle(node).visibility !== 'visible') continue;
+        if (!isVisible(node) || node.closest('[data-widget]') !== owner) continue;
         if (walker.currentNode.textContent.trim()) deliveryPath(node).append(walker.currentNode.textContent);
       }
     }
