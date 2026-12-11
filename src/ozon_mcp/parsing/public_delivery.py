@@ -98,9 +98,9 @@ def _widget_nodes(node: _Node) -> Iterator[_Node]:
             yield from _widget_nodes(child)
 
 
-def _subline_text(node: _Node) -> str:
+def _widget_text(node: _Node) -> str:
     parts = (
-        child.strip() if isinstance(child, str) else _subline_text(child)
+        child.strip() if isinstance(child, str) else _widget_text(child)
         for child in node.children
         if isinstance(child, str) or "data-widget" not in child.attrs
     )
@@ -109,7 +109,7 @@ def _subline_text(node: _Node) -> str:
 
 def _button_dates(widget: _Node) -> list[str]:
     return [
-        _subline_text(row)
+        _widget_text(row)
         for row in _widget_nodes(widget)
         if row.tag == "div"
         and row.parent is not None
@@ -140,16 +140,16 @@ def _destination_locations(widget: _Node) -> list[str]:
             for node in _widget_nodes(content)
             if next((parent for parent in _ancestors(node) if "data-content" in parent.attrs), None) is content
         ]
-        captions = [_subline_text(node) for node in nodes if _has_class(node, "tsBodyControl400Small")]
-        if captions and any(caption != "Пункт Ozon •" for caption in captions):
+        captions = [_widget_text(node) for node in nodes if _has_class(node, "tsBodyControl400Small")]
+        if any(caption != "Пункт Ozon •" for caption in captions):
             continue
         courier_value = None
         if not captions and content.tag == "div" and not any(node.tag == "button" for node in nodes):
-            courier_value = _subline_text(content)
+            courier_value = _widget_text(content)
         for node in nodes:
             if node.tag != "span" or not _has_class(node, "tsBody400Small"):
                 continue
-            address = _subline_text(node)
+            address = _widget_text(node)
             if not address or _ADDRESS_PROMPT.match(address):
                 continue
             parents = list(_ancestors(node))[:3]

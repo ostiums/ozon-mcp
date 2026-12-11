@@ -137,6 +137,21 @@ PUBLIC_PAGE_READER = """() => {
     const addressField = 'span.tsBody400Small';
     const courierAddress = new RegExp(COURIER_ADDRESS_REGEXP, 'iu');
     const addressPrompt = new RegExp(ADDRESS_PROMPT_REGEXP, 'iu');
+    function isDestinationField(field, owner, value) {
+      const block = field.closest('[data-content]');
+      if (!owner.matches(addressBookSelector) || !block || block.closest('[data-widget]') !== owner) return false;
+      if (field.matches(addressField) && addressPrompt.test(value)) return false;
+      const inBlock = node => node.closest('[data-widget]') === owner &&
+                              node.closest('[data-content]') === block && isVisible(node);
+      const captions = [...block.querySelectorAll(caption)].filter(inBlock);
+      if (captions.length) {
+        return captions.every(node => block.contains(node.closest('button')) &&
+                              fieldText(visibleTextNodes(node, owner)) === 'Пункт Ozon •');
+      }
+      return field.matches('div[data-content] > div > div > ' + addressField) && courierAddress.test(value) &&
+             ![...block.querySelectorAll('button')].some(inBlock) &&
+             fieldText(visibleTextNodes(block, owner)) === value;
+    }
     const selector = [
       '[data-widget="webDelivery"]',
       '[data-widget="webAddToCart"] button > div:has(> span.tsCompact400Small)',
@@ -146,24 +161,8 @@ PUBLIC_PAGE_READER = """() => {
     for (const field of document.body.querySelectorAll(selector)) {
       if (field.parentElement.closest(selector)) continue;
       const owner = field.closest('[data-widget]');
-      const addressBook = field.closest(addressBookSelector);
       const textNodes = visibleTextNodes(field, owner);
-      if (addressBook) {
-        const block = field.closest('[data-content]');
-        if (owner !== addressBook || !block || block.closest('[data-widget]') !== owner) continue;
-        const inBlock = node => node.closest('[data-widget]') === owner &&
-                                node.closest('[data-content]') === block && isVisible(node);
-        const captions = [...block.querySelectorAll(caption)].filter(inBlock);
-        const isPickup = captions.length && captions.every(node =>
-          block.contains(node.closest('button')) && fieldText(visibleTextNodes(node, owner)) === 'Пункт Ozon •');
-        const value = fieldText(textNodes);
-        if (field.matches(addressField) && addressPrompt.test(value)) continue;
-        if (!isPickup && (
-          captions.length || !field.matches('div[data-content] > div > div > ' + addressField) ||
-          !courierAddress.test(value) || [...block.querySelectorAll('button')].some(inBlock) ||
-          fieldText(visibleTextNodes(block, owner)) !== value
-        )) continue;
-      }
+      if (field.closest(addressBookSelector) && !isDestinationField(field, owner, fieldText(textNodes))) continue;
       for (const node of textNodes) deliveryPath(node.parentElement).append(node.textContent);
     }
   }
