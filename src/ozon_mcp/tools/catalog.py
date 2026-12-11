@@ -41,6 +41,7 @@ async def search(
 ) -> list[Tile]:
     """Storefront search → product tiles (sku/title/price/url). Give a text
     query, a category slug ("produkty-dlya-doma-9200"), or both.
+    Public tiles include the displayed delivery badge when available.
     In public mode, cheap/expensive navigate in site relevance order (no price
     sorting parameter), then sort the returned tiles by displayed_price. This
     reads one rendered page, capped by limit; it is not a site-wide cheapest
@@ -90,6 +91,7 @@ async def product_details(
     """Product card: title, three prices, variants, characteristics, gallery photos.
     Public mode reads the product page's observed widgets, including pack_weight
     and nutrition with its declared basis, plus a unique visible seller.
+    delivery and address are the estimate and destination printed on that page.
     protein_per_100g prefers an explicit declaration; otherwise it is calculated
     only from explicit serving grams and protein, with the basis in the string.
     Missing or conflicting data stays null; pack weight/count is never a serving size.
@@ -140,6 +142,7 @@ async def delivery_estimate(sku_or_url: SkuOrUrl) -> DeliveryEstimate:
     """When a product would arrive, to which of the account's addresses, and
     from which warehouse ("Завтра, 2 сентября" / "ул. Данилова, 17" / "Со
     склада Ozon"). The date is relative to that address, so quote both.
+    Public mode uses the same visible delivery and address as product_details().
     This is per product, before ordering; for an existing order the dates are
     in list_orders(), and for an order being formed in get_checkout().
     """

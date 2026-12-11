@@ -10,7 +10,9 @@ The saved November search page has dates in a button inside the tile, including 
 
 ProductCard gains nullable delivery and address strings. DeliveryEstimate retains its existing schema and warehouse meaning for source. Parse a single SKU-validated document for either tool. Only return an address or pickup point the storefront associates with delivery.
 
-The November product inspection lists no webDelivery widget. Keep existing unambiguous declarations compatible and use observed product markup to select any additional source. Disambiguate duplicates and multiple options according to what the page declares. Preserve a usable card when delivery is missing.
+The November product inspection lists two webAddToCart widgets and no webDelivery. Three archived signed-in storefront review pages show the product purchase control with a second line inside its button. The lines read «Доставим послезавтра», «Доставим с 24 ноября» and «Завтра». The addressBookBarWeb widget displays «Пункт Ozon •» beside a shortened destination. Preserve the displayed truncation and keep existing unambiguous webDelivery declarations compatible.
+
+Two anonymous product requests in December reached a challenge before the product rendered. The captures establish that the reader omitted relevant controls. They do not establish when the current product page renders them. Keep the existing readiness budget.
 
 ## Verification
 
