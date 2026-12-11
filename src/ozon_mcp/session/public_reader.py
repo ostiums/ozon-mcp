@@ -81,23 +81,28 @@ READINESS = (
      getComputedStyle(n).visibility !== 'hidden' && getComputedStyle(n).display !== 'none';
  const tiles = [...document.querySelectorAll(TITLE)].some(visible);
  const product = [...document.querySelectorAll(PRODUCT)].some(visible);
- const pendingPurchase = () => {
+ const purchaseState = () => {
+     let pending_purchase = false, delivery_content = false;
      const layout = new Set(PDP_LAYOUT);
-     for (const widget of document.querySelectorAll('[data-widget="webAddToCart"]')) {
+     for (const widget of document.querySelectorAll('[data-widget="webAddToCart"],[data-widget="webDelivery"]')) {
          if (widget.closest('aside,article,header,.tile-root')) continue;
          let parent = widget.parentElement?.closest('[data-widget]');
          while (parent && layout.has(parent.dataset.widget)) parent = parent.parentElement?.closest('[data-widget]');
          if (parent) continue;
          const owned = node => visible(node) && node.closest('[data-widget]') === widget &&
              !node.closest('[hidden],[aria-hidden="true"],.tile-root,aside,article,header');
+         if (widget.dataset.widget === 'webDelivery') {
+             if (owned(widget) && widget.innerText.trim()) delivery_content = true;
+             continue;
+         }
          for (const button of widget.querySelectorAll('button')) {
              if (!owned(button)) continue;
              const rows = [...button.querySelectorAll(':scope > div > span')].filter(owned);
-             if (rows.some(n => ['В корзину', 'В корзине'].includes(n.innerText.trim())) &&
-                 !rows.some(n => n.matches('.tsCompact400Small') && n.innerText.trim())) return true;
+             if (rows.some(n => n.matches('.tsCompact400Small') && n.innerText.trim())) delivery_content = true;
+             else if (rows.some(n => ['В корзину', 'В корзине'].includes(n.innerText.trim()))) pending_purchase = true;
          }
      }
-     return false;
+     return {pending_purchase, delivery_content};
  };
  const reviewSchema = node => {
      if (!node || typeof node !== 'object') return false;
@@ -136,7 +141,7 @@ READINESS = (
  const empty = !tiles && !product && [...document.querySelectorAll('h1,h2,h3,p,span')].some(n =>
      visible(n) && EMPTY.some(phrase => (n.textContent || '').trim().toLowerCase() === phrase));
  return {title: document.title || '', url: location.href, documentEpoch: performance.timeOrigin,
-     pending_purchase: product && pendingPurchase(),
+     ...(product ? purchaseState() : {}),
      tile_ready: tiles, product_ready: product, review_ready: reviews, explicit_empty: empty};
 }"""
     .replace("PDP_LAYOUT", json.dumps(sorted(name for name in PDP_LAYOUT_WIDGETS if name)))
@@ -287,9 +292,15 @@ class _PublicRead:
         self, data: dict[str, Any], identity: tuple[Any, Any], readiness_deadline: float
     ) -> dict[str, Any] | None:
         product = product_link(self.url)
-        if not product or review_link(self.url) or delivery_from_document(data, product[1]).delivery:
+        last_snapshot = self.clock()
+        if (
+            last_snapshot >= readiness_deadline
+            or not product
+            or review_link(self.url)
+            or delivery_from_document(data, product[1]).delivery
+        ):
             return data
-        until = min(self.clock() + 9.0, readiness_deadline)
+        until = min(last_snapshot + 9.0, readiness_deadline)
         while self.clock() < until:
             await self.sleep(min(0.15, until - self.clock()))
             try:
@@ -304,6 +315,14 @@ class _PublicRead:
                 return None
             if not current.get("pending_purchase"):
                 break
+            # A second purchase button or delivery widget may declare a date first.
+            if current.get("delivery_content") and self.clock() - last_snapshot >= 0.6:
+                updated = await self.snapshot(identity)
+                if updated is None or delivery_from_document(updated, product[1]).delivery:
+                    return updated
+                last_snapshot = self.clock()
+                if last_snapshot >= until:
+                    return updated
         return await self.snapshot(identity)
 
     async def run(self, readiness_deadline: float) -> dict[str, Any] | None:

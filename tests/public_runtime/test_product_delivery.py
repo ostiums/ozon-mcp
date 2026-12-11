@@ -111,13 +111,14 @@ def test_fixed_snapshot_reads_courier_destination(
 
 
 @pytest.mark.parametrize(
-    ("label", "delay", "declared", "budget", "tool", "expected"),
+    ("label", "delay", "declaration_delay", "budget", "tool", "expected"),
     [
-        ("В корзину", 6800, False, 15, "product_details", "Доставим послезавтра"),
-        ("В корзине", 1000, False, 5, "delivery_estimate", "Завтра"),
-        ("В корзину", None, False, 2, "delivery_estimate", None),
-        ("В корзину", 0, False, 15, "product_details", "Доставим послезавтра"),
-        ("В корзине", None, True, 15, "delivery_estimate", "Завтра"),
+        ("В корзину", 6800, None, 15, "product_details", "Доставим послезавтра"),
+        ("В корзине", 1000, None, 15, "delivery_estimate", "Завтра"),
+        ("В корзину", None, None, 2, "delivery_estimate", None),
+        ("В корзину", 0, None, 15, "product_details", "Доставим послезавтра"),
+        ("В корзине", None, 1000, 15, "delivery_estimate", "Завтра"),
+        ("В корзине", None, 0, 15, "delivery_estimate", "Завтра"),
     ],
 )
 def test_product_read_waits_for_main_button(
@@ -125,7 +126,7 @@ def test_product_read_waits_for_main_button(
     label: str,
     delay: int | None,
     *,
-    declared: bool,
+    declaration_delay: int | None,
     budget: int,
     tool: str,
     expected: str | None,
@@ -140,8 +141,12 @@ def test_product_read_waits_for_main_button(
             subline = subline.replace("Доставим послезавтра", "Завтра")
         markup += f"""<script>setTimeout(() => document.querySelector('[data-widget="webAddToCart"] button')
             .insertAdjacentHTML('beforeend', '{subline}'), {delay});</script>"""
-    if declared:
-        markup += '<div data-widget="webDelivery">Завтра</div>'
+    if declaration_delay is not None:
+        markup += '<div data-widget="webDelivery">Уточняем срок</div>'
+        markup += f"""<script>setTimeout(() => document.querySelector('[data-widget="webDelivery"]')
+            .textContent = 'Завтра', {declaration_delay});</script>"""
+    if delay == 1000:
+        markup += '<div data-widget="webAddToCart"><button><div><span>В корзину</span></div></button></div>'
     markup = markup.replace(
         '<div class="tile-root"><button>',
         '<div class="tile-root"><div data-widget="webAddToCart"><button>'
@@ -161,6 +166,6 @@ def test_product_read_waits_for_main_button(
         monkeypatch.setattr(public_catalog, "get_session", lambda: session)
         result = getattr(catalog, tool)("185618681")
         assert (result.delivery, result.address) == (expected, "Примерск, улица Выдуманная, 42")
-        if declared or delay == 0:
+        if declaration_delay is not None or delay in {0, 1000}:
             assert page.evaluate("performance.now()") < 4000
         browser.close()
