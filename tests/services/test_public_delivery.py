@@ -175,3 +175,28 @@ def test_mixed_product_list_cannot_supply_a_page_estimate(monkeypatch: pytest.Mo
     with pytest.raises(OzonError, match="requested SKU"):
         catalog.delivery_estimate("1600000001")
     assert session.read_public_page.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("replacement", "expected"),
+    [
+        ("{}", "Примерск, улица Выдуманная, 42"),
+        ('<p class="tsBodyControl400Small">Аккаунт</p>{}', None),
+        ("<p>Аккаунт</p>{}", None),
+        ("<button>{}</button>", None),
+        ('<div aria-hidden="true">{}</div>', None),
+        ('<div data-widget="privateProfile">{}</div>', None),
+        ('<span class="tsBody400Small">Выберите адрес доставки</span>', None),
+        ('<span class="tsBody400Small">Укажите адрес</span>', None),
+    ],
+)
+def test_courier_destination(replacement: str, expected: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    markup = Path("tests/fixtures/public-product-courier-delivery.html").read_text(encoding="utf-8")
+    field = '<span class="tsBody400Small">Примерск, улица Выдуманная, 42</span>'
+    _check(markup.replace(field, replacement.format(field)), DATE, expected, monkeypatch)
+
+
+def test_conflicting_courier_destinations(monkeypatch: pytest.MonkeyPatch) -> None:
+    markup = Path("tests/fixtures/public-product-courier-delivery.html").read_text(encoding="utf-8")
+    other = markup.replace("Примерск, улица Выдуманная, 42", "Примерск, улица Несуществующая, 13")
+    _check(markup + other, DATE, None, monkeypatch)

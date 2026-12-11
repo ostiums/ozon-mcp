@@ -52,3 +52,43 @@ def test_fixed_snapshot_keeps_only_visible_delivery_fields(
     estimate = public_catalog.delivery_public("185618681")
     assert estimate.delivery == (None if cutoff_tag else "Доставим послезавтра")
     assert (estimate.address, estimate.source) == ("Пример... дом 1", None)
+
+
+@pytest.mark.parametrize(
+    ("address", "expected"),
+    [
+        ("Примерск, улица Выдуманная, 42", "Примерск, улица Выдуманная, 42"),
+        ("Выберите адрес доставки", None),
+    ],
+)
+def test_fixed_snapshot_reads_courier_destination(
+    monkeypatch: pytest.MonkeyPatch, address: str, expected: str | None
+) -> None:
+    markup = Path("tests/fixtures/public-product-courier-delivery.html").read_text(encoding="utf-8")
+    markup = markup.replace("Примерск, улица Выдуманная, 42", address)
+    markup = markup.replace(
+        '<div data-widget="addressBookBarWeb">',
+        '<div data-widget="addressBookBarWeb" data-account="fixture-private-header">'
+        '<div data-content><div><div><span class="tsBody400Small">fixture-private-account</span>'
+        "<p>Аккаунт</p></div></div></div>"
+        '<div data-content><div><div><span class="tsBody400Small">fixture-private-button</span>'
+        "<button></button></div></div></div>"
+        '<div data-content style="display: none"><div><div>'
+        '<span class="tsBody400Small">fixture-private-hidden</span></div></div></div>',
+    )
+    url = "https://www.ozon.ru/product/185618681/"
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.route("**/*", lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=markup))
+        page.goto(url)
+        document = page.evaluate(PUBLIC_PAGE_READER)
+        browser.close()
+    assert "fixture-private" not in str(document)
+    if expected is None:
+        assert address not in document["deliveryHtml"]
+    session = Mock()
+    session.read_public_page.return_value = document
+    monkeypatch.setattr(public_catalog, "get_session", lambda: session)
+    estimate = public_catalog.delivery_public("185618681")
+    assert (estimate.delivery, estimate.address, estimate.source) == ("Доставим послезавтра", expected, None)

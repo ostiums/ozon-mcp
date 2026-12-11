@@ -84,7 +84,7 @@ PUBLIC_PAGE_READER = """() => {
     if (!copy.hidden) visible.appendChild(copy);
   }
   // Keep the text and its widget ancestry so the parser can identify the product
-  // and pickup point without collecting header or purchase-control attributes.
+  // and destination without collecting header or purchase-control attributes.
   const delivery = document.implementation.createHTMLDocument().createElement('div');
   if (productPage) {
     const copies = new Map([[document.body, delivery]]);
@@ -104,28 +104,49 @@ PUBLIC_PAGE_READER = """() => {
     const isVisible = node =>
       !node.closest('script, style, noscript, template, iframe, [hidden], [aria-hidden="true"]') &&
       node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
-    const caption = '[data-widget="addressBookBarWeb"] [data-content] button .tsBodyControl400Small';
-    const pickupBlocks = new Set([...document.body.querySelectorAll(caption)]
-      .filter(node => node.closest('[data-widget]').dataset.widget === 'addressBookBarWeb' &&
-                      isVisible(node) && node.innerText.trim() === 'Пункт Ozon •')
-      .map(node => node.closest('[data-content]')));
-    const selector = [
-      '[data-widget="webDelivery"]',
-      '[data-widget="webAddToCart"] button > div:has(> span.tsCompact400Small)',
-      caption,
-      '[data-widget="addressBookBarWeb"] [data-content] span.tsBody400Small'
-    ].join(',');
-    for (const field of document.body.querySelectorAll(selector)) {
-      if (field.parentElement.closest(selector)) continue;
-      const owner = field.closest('[data-widget]');
-      const addressBook = field.closest('[data-widget="addressBookBarWeb"]');
-      if (addressBook && (owner !== addressBook || !pickupBlocks.has(field.closest('[data-content]')))) continue;
+    function visibleTextNodes(field, owner) {
+      const nodes = [];
       const walker = document.createTreeWalker(field, NodeFilter.SHOW_TEXT);
       while (walker.nextNode()) {
         const node = walker.currentNode.parentElement;
         if (!isVisible(node) || node.closest('[data-widget]') !== owner) continue;
-        if (walker.currentNode.textContent.trim()) deliveryPath(node).append(walker.currentNode.textContent);
+        if (walker.currentNode.textContent.trim()) nodes.push(walker.currentNode);
       }
+      return nodes;
+    }
+    const fieldText = nodes => nodes.map(node => node.textContent.trim()).join(' ');
+    const addressBookSelector = '[data-widget="addressBookBarWeb"]';
+    const caption = '.tsBodyControl400Small';
+    const addressField = 'span.tsBody400Small';
+    const addressPrompt = /^(?:выберите|выбрать|укажите|указать|добавьте|добавить|введите|ввести|уточните|уточнить)$/iu;
+    const selector = [
+      '[data-widget="webDelivery"]',
+      '[data-widget="webAddToCart"] button > div:has(> span.tsCompact400Small)',
+      addressBookSelector + ' [data-content] ' + caption,
+      addressBookSelector + ' [data-content] ' + addressField
+    ].join(',');
+    for (const field of document.body.querySelectorAll(selector)) {
+      if (field.parentElement.closest(selector)) continue;
+      const owner = field.closest('[data-widget]');
+      const addressBook = field.closest(addressBookSelector);
+      const textNodes = visibleTextNodes(field, owner);
+      if (addressBook) {
+        const block = field.closest('[data-content]');
+        if (owner !== addressBook || !block || block.closest('[data-widget]') !== owner) continue;
+        const inBlock = node => node.closest('[data-widget]') === owner &&
+                                node.closest('[data-content]') === block && isVisible(node);
+        const captions = [...block.querySelectorAll(caption)].filter(inBlock);
+        const isPickup = captions.length && captions.every(node =>
+          block.contains(node.closest('button')) && fieldText(visibleTextNodes(node, owner)) === 'Пункт Ozon •');
+        const value = fieldText(textNodes);
+        const isPrompt = addressPrompt.test(value.split(/\\s+/u)[0]) || value.toLowerCase() === 'адрес доставки';
+        if (field.matches(addressField) && (!value || isPrompt)) continue;
+        if (!isPickup && (
+          captions.length || !field.matches('div[data-content] > div > div > ' + addressField) ||
+          [...block.querySelectorAll('button')].some(inBlock) || fieldText(visibleTextNodes(block, owner)) !== value
+        )) continue;
+      }
+      for (const node of textNodes) deliveryPath(node.parentElement).append(node.textContent);
     }
   }
   const reviewLinks = [...document.querySelectorAll('a[rel~="next"], link[rel~="next"]')]
