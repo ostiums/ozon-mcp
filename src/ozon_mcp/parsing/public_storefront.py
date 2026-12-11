@@ -118,6 +118,7 @@ class PublicProduct:
     description: str | None = None
     characteristics: list[Characteristic] = field(default_factory=list)
     variants: list[Variant] = field(default_factory=list)
+    delivery: str | None = None
 
 
 def snapshot_reserve_ms(total_ms: int) -> int:

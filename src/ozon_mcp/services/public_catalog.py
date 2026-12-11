@@ -171,6 +171,7 @@ def _tile(product: PublicProduct) -> Tile:
         price_old=product.price_old,
         displayed_price=product.displayed_price,
         url=product.url,
+        delivery=product.delivery,
     )
 
 

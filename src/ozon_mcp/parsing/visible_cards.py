@@ -27,6 +27,12 @@ _SKIP_TAGS: Final = frozenset({"script", "style", "noscript", "template", "ifram
 _VOID_TAGS: Final = frozenset({"area", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "wbr"})
 _TITLE_CLASS: Final = "tsBody500Medium"
 _PRICE_CLASS: Final = "tsHeadline500Medium"
+_DELIVERY_DATE: Final = re.compile(
+    r"сегодня|завтра|послезавтра|за\s+(?:час|\d+\s+минут[уы]?)|"
+    r"(?:с\s+)?(?:[1-9]|[12][0-9]|3[01])\s+(?:января|февраля|марта|апреля|мая|июня|июля|"
+    r"августа|сентября|октября|ноября|декабря)",
+    re.IGNORECASE,
+)
 # Both observed layouts; each grid is a strict descendant of the paginator.
 PUBLIC_PAGINATOR: Final = 'div[data-widget="infiniteVirtualPaginator"]'
 PUBLIC_GRID: Final = 'div:is(.tileGridDesktop, [data-widget="tileGridDesktop"])'
@@ -59,9 +65,17 @@ def visible_products(markup: str) -> tuple[list[PublicProduct], bool]:
     tiles = _tiles(root)
     if not tiles:
         return [], _states_empty(_text(root))
-    products = [product for product in (_tile_product(tile) for tile in tiles) if product is not None]
-    if not products:
-        return [], False
+    products = []
+    badges_by_sku: dict[str, set[str]] = {}
+    for tile in tiles:
+        product = _tile_product(tile)
+        if product is None:
+            continue
+        products.append(product)
+        badges_by_sku.setdefault(product.sku, set()).update(_delivery_badges(tile))
+    for product in products:
+        badges = badges_by_sku[product.sku]
+        product.delivery = next(iter(badges)) if len(badges) == 1 else None
     return products, False
 
 
@@ -130,6 +144,20 @@ def _title(tile: _Node, sku: str) -> str | None:
 def _displayed_price(tile: _Node) -> str | None:
     texts = [_text(node) for node in _walk(tile) if node.tag == "span" and _has_class(node, _PRICE_CLASS)]
     return _one([text for text in texts if text])
+
+
+def _delivery_badges(tile: _Node) -> set[str]:
+    return {
+        label
+        for node in _walk(tile)
+        if node.tag == "div"
+        and _has_class(node, "tsBodyControl500Medium")
+        and node.parent is not None
+        and node.parent.tag == "div"
+        and node.parent.parent is not None
+        and node.parent.parent.tag == "button"
+        and _DELIVERY_DATE.fullmatch(label := _text(node))
+    }
 
 
 def _one(values: list[str]) -> str | None:
