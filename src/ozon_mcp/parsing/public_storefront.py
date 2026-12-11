@@ -21,6 +21,18 @@ _PRODUCT_URL: Final = re.compile(r"/product/(?:[a-z0-9-]*-)?(\d{6,})/?$")
 _ORIGIN = "https://www.ozon.ru"
 _SNAPSHOT_RESERVE_MS: Final = 3_000
 _QUERY_KEY: Final = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,40}$")
+_STREET_TYPE: Final = (
+    r"(?:улица|ул\.|шоссе|ш\.|проспект|пр-т|пр-кт|просп\.|переулок|пер\.|площадь|пл\."
+    r"|бульвар|бул\.|б-р|проезд|пр-д|набережная|наб\.|тупик|туп\.)"
+)
+_PLACE_NAME: Final = r"[А-ЯЁа-яё][А-ЯЁа-яё .-]*"
+COURIER_ADDRESS_PATTERN: Final = (
+    rf"^(?:{_PLACE_NAME},\s*)*(?:"
+    rf"(?:{_STREET_TYPE}\s+[^,:\r\n]+|[^,:\r\n]+\s+{_STREET_TYPE})(?:\s*,\s*|\s+)"
+    rf"|{_PLACE_NAME},\s*{_PLACE_NAME},\s*)"
+    r"(?:дом\s+|д\.\s*)?[0-9]+[А-ЯЁа-яёA-Za-z]?(?:/[0-9]+[А-ЯЁа-яёA-Za-z]?)?"
+    r"(?:\s*(?:корпус|корп\.?|к\.?|строение|стр\.?)\s*[0-9]+[А-ЯЁа-яёA-Za-z]?)*$"
+)
 _URL_CLASSES: Final = frozenset({
     "about:blank",
     "ozon-search",
@@ -118,7 +130,7 @@ PUBLIC_PAGE_READER = """() => {
     const addressBookSelector = '[data-widget="addressBookBarWeb"]';
     const caption = '.tsBodyControl400Small';
     const addressField = 'span.tsBody400Small';
-    const addressPrompt = /^(?:выберите|выбрать|укажите|указать|добавьте|добавить|введите|ввести|уточните|уточнить)$/iu;
+    const courierAddress = new RegExp(COURIER_ADDRESS_REGEXP, 'iu');
     const selector = [
       '[data-widget="webDelivery"]',
       '[data-widget="webAddToCart"] button > div:has(> span.tsCompact400Small)',
@@ -139,11 +151,10 @@ PUBLIC_PAGE_READER = """() => {
         const isPickup = captions.length && captions.every(node =>
           block.contains(node.closest('button')) && fieldText(visibleTextNodes(node, owner)) === 'Пункт Ozon •');
         const value = fieldText(textNodes);
-        const isPrompt = addressPrompt.test(value.split(/\\s+/u)[0]) || value.toLowerCase() === 'адрес доставки';
-        if (field.matches(addressField) && (!value || isPrompt)) continue;
         if (!isPickup && (
           captions.length || !field.matches('div[data-content] > div > div > ' + addressField) ||
-          [...block.querySelectorAll('button')].some(inBlock) || fieldText(visibleTextNodes(block, owner)) !== value
+          !courierAddress.test(value) || [...block.querySelectorAll('button')].some(inBlock) ||
+          fieldText(visibleTextNodes(block, owner)) !== value
         )) continue;
       }
       for (const node of textNodes) deliveryPath(node.parentElement).append(node.textContent);
@@ -160,7 +171,7 @@ PUBLIC_PAGE_READER = """() => {
   );
   return { title: document.title || "", url: location.href, documentEpoch: performance.timeOrigin,
            jsonLd, microdata, reviewLinks, widgetStates, deliveryHtml: delivery.innerHTML, html: visible.innerHTML };
-}"""
+}""".replace("COURIER_ADDRESS_REGEXP", json.dumps(COURIER_ADDRESS_PATTERN))
 
 # Owned-page state at a tile deadline. No markup, URL, cookies, or storage.
 DEADLINE_VISIBILITY: Final = """() => ({

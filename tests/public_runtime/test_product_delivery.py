@@ -58,7 +58,12 @@ def test_fixed_snapshot_keeps_only_visible_delivery_fields(
     ("address", "expected"),
     [
         ("Примерск, улица Выдуманная, 42", "Примерск, улица Выдуманная, 42"),
+        ("Примерск, Выдуманное ш., 107 к. 2", "Примерск, Выдуманное ш., 107 к. 2"),
+        ("Примерск, Берёзовая, 42", "Примерск, Берёзовая, 42"),
         ("Выберите адрес доставки", None),
+        ("Выберите: адрес доставки", None),
+        ("Адрес не указан", None),
+        ("fixture-private-exact-path", None),
     ],
 )
 def test_fixed_snapshot_reads_courier_destination(

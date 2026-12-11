@@ -5,6 +5,7 @@ from collections.abc import Iterator, Sequence
 from typing import Any
 
 from ozon_mcp.models.catalog import DeliveryEstimate
+from ozon_mcp.parsing.public_storefront import COURIER_ADDRESS_PATTERN
 from ozon_mcp.parsing.visible_cards import (
     CALENDAR_DATE,
     DAY_OF_MONTH,
@@ -28,11 +29,7 @@ _PDP_WIDGETS = _PAGE_LAYOUT | {
     None,
 }
 _ADDRESS_WIDGETS = _PAGE_LAYOUT | {"header", None}
-_ADDRESS_PROMPT = re.compile(
-    r"^(?:выберите|выбрать|укажите|указать|добавьте|добавить|введите|ввести|уточните|уточнить)(?:\s|$)"
-    r"|^адрес доставки$",
-    re.IGNORECASE,
-)
+_COURIER_ADDRESS = re.compile(COURIER_ADDRESS_PATTERN, re.IGNORECASE)
 _DELIVERY_LABEL = re.compile(r"^(?:Доставим|Доставка)\b\s*[:–—-]?\s*", re.IGNORECASE)
 _ARRIVAL = re.compile(
     rf"{DELIVERY_DATE.pattern}"
@@ -152,11 +149,11 @@ def _destination_locations(widget: _Node) -> list[str]:
             if node.tag != "span" or not _has_class(node, "tsBody400Small"):
                 continue
             address = _subline_text(node)
-            if not address or _ADDRESS_PROMPT.match(address):
+            if not address:
                 continue
             parents = list(_ancestors(node))[:3]
             courier_path = [parent.tag for parent in parents] == ["div", "div", "div"] and parents[2] is content
-            if captions or (courier_path and courier_value == address):
+            if captions or (courier_path and courier_value == address and _COURIER_ADDRESS.fullmatch(address)):
                 locations.append(address)
     return locations
 

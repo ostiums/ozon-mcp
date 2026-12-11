@@ -181,6 +181,8 @@ def test_mixed_product_list_cannot_supply_a_page_estimate(monkeypatch: pytest.Mo
     ("replacement", "expected"),
     [
         ("{}", "Примерск, улица Выдуманная, 42"),
+        ('<span class="tsBody400Small">Примерск, Выдуманное ш., 107 к. 2</span>', "Примерск, Выдуманное ш., 107 к. 2"),
+        ('<span class="tsBody400Small">Примерск, Берёзовая, 42</span>', "Примерск, Берёзовая, 42"),
         ('<p class="tsBodyControl400Small">Аккаунт</p>{}', None),
         ("<p>Аккаунт</p>{}", None),
         ("<button>{}</button>", None),
@@ -188,6 +190,9 @@ def test_mixed_product_list_cannot_supply_a_page_estimate(monkeypatch: pytest.Mo
         ('<div data-widget="privateProfile">{}</div>', None),
         ('<span class="tsBody400Small">Выберите адрес доставки</span>', None),
         ('<span class="tsBody400Small">Укажите адрес</span>', None),
+        ('<span class="tsBody400Small">Выберите: адрес доставки</span>', None),
+        ('<span class="tsBody400Small">Адрес не указан</span>', None),
+        ('<span class="tsBody400Small">fixture-private-exact-path</span>', None),
     ],
 )
 def test_courier_destination(replacement: str, expected: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
