@@ -7,6 +7,7 @@ from playwright.sync_api import sync_playwright
 from ozon_mcp.parsing.public_storefront import PUBLIC_PAGE_READER
 from ozon_mcp.services import catalog, public_catalog
 from ozon_mcp.session import transport
+from ozon_mcp.session.public_reader import READINESS
 from ozon_mcp.session.transport import OzonSession
 from ozon_mcp.settings import OzonSettings
 
@@ -168,4 +169,24 @@ def test_product_read_waits_for_main_button(
         assert (result.delivery, result.address) == (expected, "Примерск, улица Выдуманная, 42")
         if declaration_delay is not None or delay in {0, 1000}:
             assert page.evaluate("performance.now()") < 4000
+        browser.close()
+
+
+def test_readiness_tracks_only_visible_main_delivery_text() -> None:
+    markup = Path("tests/fixtures/public-product-courier-delivery.html").read_text(encoding="utf-8")
+    markup += """<div data-widget="webDelivery"><span id="date">Сегодня</span>
+        <span data-widget="anotherWidget" id="foreign">Пример</span><span hidden id="hidden">Скрыто</span></div>"""
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.set_content(markup)
+        initial = page.evaluate(READINESS)["delivery_token"]
+        assert isinstance(initial, int)
+        page.evaluate("""() => {
+            for (const id of ['foreign', 'hidden']) document.getElementById(id).textContent = 'Доставим завтра';
+            document.querySelector('.tile-root button').textContent = 'Завтра';
+        }""")
+        assert page.evaluate(READINESS)["delivery_token"] == initial
+        page.locator("#date").evaluate("node => node.textContent = 'В пятницу'")
+        assert page.evaluate(READINESS)["delivery_token"] != initial
         browser.close()

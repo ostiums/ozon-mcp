@@ -82,7 +82,7 @@ READINESS = (
  const tiles = [...document.querySelectorAll(TITLE)].some(visible);
  const product = [...document.querySelectorAll(PRODUCT)].some(visible);
  const purchaseState = () => {
-     let pending_purchase = false, delivery_content = false;
+     let pending_purchase = false, delivery_token = 2166136261;
      const layout = new Set(PDP_LAYOUT);
      for (const widget of document.querySelectorAll('[data-widget="webAddToCart"],[data-widget="webDelivery"]')) {
          if (widget.closest('aside,article,header,.tile-root')) continue;
@@ -91,18 +91,32 @@ READINESS = (
          if (parent) continue;
          const owned = node => visible(node) && node.closest('[data-widget]') === widget &&
              !node.closest('[hidden],[aria-hidden="true"],.tile-root,aside,article,header');
+         // Compare only visible, widget-owned delivery text without returning it to the caller.
+         const trackText = field => {
+             const walker = document.createTreeWalker(field, NodeFilter.SHOW_TEXT);
+             while (walker.nextNode()) {
+                 const node = walker.currentNode;
+                 const text = node.textContent.trim();
+                 if (!text || !owned(node.parentElement)) continue;
+                 for (let i = 0; i < text.length; i++) {
+                     delivery_token = Math.imul(delivery_token ^ text.charCodeAt(i), 16777619);
+                 }
+                 delivery_token = Math.imul(delivery_token, 16777619);
+             }
+         };
          if (widget.dataset.widget === 'webDelivery') {
-             if (owned(widget) && widget.innerText.trim()) delivery_content = true;
+             trackText(widget);
              continue;
          }
          for (const button of widget.querySelectorAll('button')) {
              if (!owned(button)) continue;
              const rows = [...button.querySelectorAll(':scope > div > span')].filter(owned);
-             if (rows.some(n => n.matches('.tsCompact400Small') && n.innerText.trim())) delivery_content = true;
+             const sublines = rows.filter(n => n.matches('.tsCompact400Small') && n.innerText.trim());
+             if (sublines.length) sublines.forEach(n => trackText(n.parentElement));
              else if (rows.some(n => ['В корзину', 'В корзине'].includes(n.innerText.trim()))) pending_purchase = true;
          }
      }
-     return {pending_purchase, delivery_content};
+     return {pending_purchase, delivery_token};
  };
  const reviewSchema = node => {
      if (!node || typeof node !== 'object') return false;
@@ -292,15 +306,15 @@ class _PublicRead:
         self, data: dict[str, Any], identity: tuple[Any, Any], readiness_deadline: float
     ) -> dict[str, Any] | None:
         product = product_link(self.url)
-        last_snapshot = self.clock()
+        now = self.clock()
         if (
-            last_snapshot >= readiness_deadline
+            now >= readiness_deadline
             or not product
             or review_link(self.url)
             or delivery_from_document(data, product[1]).delivery
         ):
             return data
-        until = min(last_snapshot + 9.0, readiness_deadline)
+        until = min(now + 9.0, readiness_deadline)
         while self.clock() < until:
             await self.sleep(min(0.15, until - self.clock()))
             try:
@@ -310,18 +324,18 @@ class _PublicRead:
                 break  # The subline is optional. The snapshot still has its reserved time.
             if current is None or (current.get("url"), current.get("documentEpoch")) != identity:
                 return None
+            previous_token = self.sample.get("delivery_token")
             self.sample = current
             if not self.readable():
                 return None
             if not current.get("pending_purchase"):
                 break
             # A second purchase button or delivery widget may declare a date first.
-            if current.get("delivery_content") and self.clock() - last_snapshot >= 0.6:
+            if current.get("delivery_token") != previous_token:
                 updated = await self.snapshot(identity)
                 if updated is None or delivery_from_document(updated, product[1]).delivery:
                     return updated
-                last_snapshot = self.clock()
-                if last_snapshot >= until:
+                if self.clock() >= until:
                     return updated
         return await self.snapshot(identity)
 
