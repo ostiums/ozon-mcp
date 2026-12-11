@@ -96,14 +96,23 @@ def _widget_nodes(node: _Node) -> Iterator[_Node]:
             yield from _widget_nodes(child)
 
 
-def _button_dates(widget: _Node) -> list[str | None]:
+def _subline_text(node: _Node) -> str:
+    parts = (
+        child.strip() if isinstance(child, str) else _subline_text(child)
+        for child in node.children
+        if isinstance(child, str) or "data-widget" not in child.attrs
+    )
+    return " ".join(part for part in parts if part)
+
+
+def _button_dates(widget: _Node) -> list[str]:
     return [
-        line
-        for button in _widget_nodes(widget)
-        if button.tag == "button"
-        for span in _widget_nodes(button)
-        if span.tag == "span" and _has_class(span, "tsCompact400Small")
-        for line in _delivery_lines(span.parent if span.parent and span.parent.tag == "div" else span)
+        _subline_text(row)
+        for row in _widget_nodes(widget)
+        if row.tag == "div"
+        and row.parent is not None
+        and row.parent.tag == "button"
+        and any(isinstance(c, _Node) and c.tag == "span" and _has_class(c, "tsCompact400Small") for c in row.children)
     ]
 
 

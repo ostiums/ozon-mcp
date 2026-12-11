@@ -10,8 +10,10 @@ from ozon_mcp.services import public_catalog
 FIXTURE = Path("tests/fixtures/public-product-delivery.html")
 
 
-@pytest.mark.parametrize("cutoff", [False, True])
-def test_fixed_snapshot_keeps_only_visible_delivery_fields(monkeypatch: pytest.MonkeyPatch, *, cutoff: bool) -> None:
+@pytest.mark.parametrize("cutoff_tag", [None, "div", "p", "span"])
+def test_fixed_snapshot_keeps_only_visible_delivery_fields(
+    monkeypatch: pytest.MonkeyPatch, cutoff_tag: str | None
+) -> None:
     markup = FIXTURE.read_text(encoding="utf-8").replace("data-addressbookbar", 'data-account="fixture-private-header"')
     markup = markup.replace(
         'data-widget="webAddToCart"', 'data-widget="webAddToCart" data-state="fixture-private-cart"'
@@ -30,10 +32,10 @@ def test_fixed_snapshot_keeps_only_visible_delivery_fields(monkeypatch: pytest.M
         'Пример... дом 1</span><div data-widget="anotherWidget">'
         '<span class="tsBody400Small">fixture-private-nested</span></div>',
     )
-    if cutoff:
+    if cutoff_tag:
         markup = markup.replace(
-            '<span class="tsCompact400Small">Доставим послезавтра',
-            'Закажите до <span class="tsCompact400Small">24 декабря',
+            '<div><span class="tsCompact400Small">Доставим послезавтра</span></div>',
+            f'<{cutoff_tag}>Закажите до <span class="tsCompact400Small">24 декабря</span></{cutoff_tag}>',
         )
     url = "https://www.ozon.ru/product/185618681/"
     with sync_playwright() as pw:
@@ -48,5 +50,5 @@ def test_fixed_snapshot_keeps_only_visible_delivery_fields(monkeypatch: pytest.M
     session.read_public_page.return_value = document
     monkeypatch.setattr(public_catalog, "get_session", lambda: session)
     estimate = public_catalog.delivery_public("185618681")
-    assert estimate.delivery == (None if cutoff else "Доставим послезавтра")
+    assert estimate.delivery == (None if cutoff_tag else "Доставим послезавтра")
     assert (estimate.address, estimate.source) == ("Пример... дом 1", None)

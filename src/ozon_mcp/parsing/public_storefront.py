@@ -111,8 +111,7 @@ PUBLIC_PAGE_READER = """() => {
       .map(node => node.closest('[data-content]')));
     const selector = [
       '[data-widget="webDelivery"]',
-      '[data-widget="webAddToCart"] button div:has(> span.tsCompact400Small)',
-      '[data-widget="webAddToCart"] button span.tsCompact400Small',
+      '[data-widget="webAddToCart"] button > div:has(> span.tsCompact400Small)',
       caption,
       '[data-widget="addressBookBarWeb"] [data-content] span.tsBody400Small'
     ].join(',');

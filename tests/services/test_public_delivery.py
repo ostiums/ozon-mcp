@@ -127,10 +127,15 @@ def test_only_current_product_and_selected_location(monkeypatch: pytest.MonkeyPa
     _check(markup + distractions, DATE, LOCATION, monkeypatch)
     _check(markup.replace("Пункт Ozon •", "Аккаунт") + distractions, DATE, None, monkeypatch)
     _check(markup.replace(DATE, "Бонусы за покупку") + distractions, None, LOCATION, monkeypatch)
-    cutoff = markup.replace(
-        f'<span class="tsCompact400Small">{DATE}', 'Закажите до <span class="tsCompact400Small">24 декабря'
+
+
+@pytest.mark.parametrize("tag", ["div", "p", "span"])
+def test_purchase_cutoff_is_not_an_arrival(tag: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    markup = FIXTURE.read_text(encoding="utf-8").replace(
+        f'<div><span class="tsCompact400Small">{DATE}</span></div>',
+        f'<{tag}>Закажите до <span class="tsCompact400Small">24 декабря</span></{tag}>',
     )
-    _check(cutoff, None, LOCATION, monkeypatch)
+    _check(markup, None, LOCATION, monkeypatch)
 
 
 def test_schema_only_product_with_delivery(monkeypatch: pytest.MonkeyPatch) -> None:
