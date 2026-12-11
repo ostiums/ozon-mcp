@@ -12,10 +12,13 @@ from ozon_mcp.parsing.public_reviews import PublicReviewCollection, review_urls_
 from ozon_mcp.parsing.public_storefront import (
     PublicProduct,
     format_public_diagnostics,
+    product_link,
     products_from_document,
 )
 from ozon_mcp.settings import get_settings
 from ozon_mcp.utils.money import to_kopecks
+
+_PRODUCT_IDENTITY_ERROR = "Public product page did not declare the requested SKU."
 
 
 def public_storefront_enabled() -> bool:
@@ -59,14 +62,14 @@ def search_public(
 
 def product_public(sku: str) -> ProductCard:
     """The product page's own declared card. A different SKU is not returned."""
-    products = [product for product in _declared_products(f"/product/{sku}/") if product.sku == sku]
-    if len(products) != 1:
-        message = "Public product page did not declare this SKU. Nothing was read."
-        raise OzonError(message)
-    product = products[0]
+    product, estimate = _product_and_delivery(sku)
+    if estimate is None:
+        estimate = DeliveryEstimate(sku=sku)
     return ProductCard(
         title=product.title,
         sku=product.sku,
+        delivery=estimate.delivery,
+        address=estimate.address,
         url=product.url,
         pack_weight=product.pack_weight,
         nutrition=product.nutrition,
@@ -171,6 +174,7 @@ def _tile(product: PublicProduct) -> Tile:
         price_old=product.price_old,
         displayed_price=product.displayed_price,
         url=product.url,
+        delivery=product.delivery,
     )
 
 
@@ -181,11 +185,28 @@ def _sort_key(tile: Tile, *, descending: bool) -> tuple[bool, int]:
 
 def delivery_public(sku: str) -> DeliveryEstimate:
     """Read only an explicit public delivery declaration for the requested SKU."""
+    _, estimate = _product_and_delivery(sku)
+    if estimate is None:
+        raise OzonError(_PRODUCT_IDENTITY_ERROR)
+    return estimate
+
+
+def _product_and_delivery(sku: str) -> tuple[PublicProduct, DeliveryEstimate | None]:
+    """A matching card may share a page. Delivery requires a single declared product."""
     document = get_session().read_public_page(f"/product/{sku}/")
-    products = products_from_document(document)
-    if not products or len(products) != 1 or products[0].sku != sku:
-        raise OzonError("Public delivery page did not declare the requested SKU.")
-    return DeliveryEstimate(sku=sku, delivery=delivery_from_document(document))
+    if not isinstance(document, dict):
+        document = {}
+    url = document.get("url")
+    products = products_from_document(document) or []
+    matches = [product for product in products if product.sku == sku]
+    if url:
+        identity = product_link(url)
+        if identity is None or identity[1] != sku:
+            raise OzonError(_PRODUCT_IDENTITY_ERROR)
+    if len(matches) != 1:
+        raise OzonError(_PRODUCT_IDENTITY_ERROR)
+    estimate = delivery_from_document(document, sku) if len(products) == 1 else None
+    return matches[0], estimate
 
 
 def reviews_public(sku: str, limit: int, sort: str) -> Reviews:

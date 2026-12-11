@@ -440,8 +440,11 @@ products across the entire site. Public product cards can include pack weight,
 nutrition and a unique visible seller. Explicit protein per 100 g takes priority;
 calculation requires explicit per-serving protein **and** serving grams. The
 string records its basis. Pack weight divided by serving count is never used.
-Optional delivery text comes only from the product's visible `webDelivery`
-widget; unknown or ambiguous layouts return null. This is not a checkout quote.
+Public search returns each tile's delivery badge in `delivery`, for example
+«Завтра» or «19 ноября». Both `product_details` and `delivery_estimate` read
+`delivery` and `address` from the same product page. The estimate can appear
+under «В корзину». The address can be a shortened pickup-point label, exactly
+as displayed. Missing or conflicting values are null.
 
 Public catalog mode still supports the connector's existing account operations.
 They use same-origin requests in the owned authenticated browser, after ensuring

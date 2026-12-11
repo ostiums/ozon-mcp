@@ -168,6 +168,8 @@ class ProductCard(OzonModel):
         description="The amount printed on the public page when its price role was not labeled.",
     )
     url: str | None = None
+    delivery: str | None = Field(default=None, description="The arrival estimate shown on the public product page.")
+    address: str | None = Field(default=None, description="The delivery destination as displayed on the public page.")
     pack_weight: str | None = Field(default=None, description="Explicit public pack weight, with unit.")
     nutrition: str | None = Field(default=None, description="Public nutrition text, retaining its declared basis.")
     protein_per_100g: str | None = Field(

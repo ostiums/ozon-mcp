@@ -8,6 +8,8 @@ Notable changes are documented here. The format follows
 
 ### Added
 
+- Public `search` returns the delivery badge printed on each product tile. Public `product_details` adds nullable `delivery` and `address` fields. It shares the product-page estimate and destination with `delivery_estimate`.
+
 - `runtime_health` checks the public browser and display, the configured proxy TCP listener and the installed Git revision. The deployment check supports `--check-only`.
 - `OZON_DISPLAY=private` gives the public browser owner its own authenticated Xvfb. Launch failures reach the caller and the private owner log.
 - Optional `OZON_BROWSER_CHANNEL=chrome` selects the installed stable Chrome channel. The default remains Playwright's Chromium.
