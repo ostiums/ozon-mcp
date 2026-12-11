@@ -5,7 +5,17 @@ from collections.abc import Iterator
 from typing import Any
 
 from ozon_mcp.models.catalog import DeliveryEstimate
-from ozon_mcp.parsing.visible_cards import DELIVERY_DATE, _has_class, _Node, _one, _parse, _text, _walk
+from ozon_mcp.parsing.visible_cards import (
+    CALENDAR_DATE,
+    DELIVERY_DATE,
+    RELATIVE_DAY,
+    _has_class,
+    _Node,
+    _one,
+    _parse,
+    _text,
+    _walk,
+)
 
 _PAGE_LAYOUT = {"blockVertical", "wallpaper", "container", "row", "column"}
 _PDP_WIDGETS = _PAGE_LAYOUT | {
@@ -18,8 +28,12 @@ _PDP_WIDGETS = _PAGE_LAYOUT | {
     None,
 }
 _ADDRESS_WIDGETS = _PAGE_LAYOUT | {"header", None}
-_DATE_TOKEN = re.compile(rf"\b(?:{DELIVERY_DATE.pattern})\b", re.IGNORECASE)
-_DELIVERY_LABEL = re.compile(r"\b(?:Доставим|Доставка)\b", re.IGNORECASE)
+_DELIVERY_LABEL = re.compile(r"^(?:Доставим|Доставка)\b\s*", re.IGNORECASE)
+_ARRIVAL = re.compile(
+    rf"{DELIVERY_DATE.pattern}|(?:{RELATIVE_DAY}),\s*{CALENDAR_DATE}|с\s+{CALENDAR_DATE}\s+по\s+{CALENDAR_DATE}|"
+    r"через\s+(?:\d+\s+)?(?:день|дня|дней|час|часа|часов|неделю|недели|недель)",
+    re.IGNORECASE,
+)
 
 
 def _ancestors(node: _Node) -> Iterator[_Node]:
@@ -39,37 +53,65 @@ def _in_layout(node: _Node, widgets: set[str | None]) -> bool:
     )
 
 
-def _delivery_lines(widget: _Node) -> list[str]:
-    blocks = [child for child in widget.children if isinstance(child, _Node) and child.tag in {"div", "p", "li", "ul"}]
-    if len(widget.children) > 1 and all(isinstance(n, _Node) and _DATE_TOKEN.search(_text(n)) for n in widget.children):
-        blocks = [n for n in widget.children if isinstance(n, _Node)]
-    if blocks and len(blocks) == len(widget.children):
-        return [line for block in blocks for line in _delivery_lines(block)]
-    text = _text(widget)
-    if _DATE_TOKEN.search(text) or _DELIVERY_LABEL.search(text):
+def _arrival_value(text: str) -> str | None:
+    value = _DELIVERY_LABEL.sub("", text)
+    return value.casefold() if _ARRIVAL.fullmatch(value) else None
+
+
+def _delivery_lines(node: _Node) -> list[str]:
+    parts: list[str] = []
+    has_direct_text = False
+    for child in node.children:
+        if isinstance(child, str):
+            parts.append(child.strip())
+            has_direct_text = True
+        elif "data-widget" not in child.attrs:
+            parts.extend(_delivery_lines(child))
+    text = " ".join(parts)
+    if len(parts) <= 1:
+        return parts
+    if has_direct_text or _arrival_value(text):
         return [text]
-    return []
+    if all(_arrival_value(line) or _DELIVERY_LABEL.match(line) for line in parts):
+        return parts
+    # Beside unrelated copy, a bare date could belong to that copy (e.g. an order cutoff).
+    return [line for line in parts if _DELIVERY_LABEL.match(line)]
+
+
+def _widget_nodes(node: _Node) -> Iterator[_Node]:
+    yield node
+    for child in node.children:
+        if isinstance(child, _Node) and "data-widget" not in child.attrs:
+            yield from _widget_nodes(child)
 
 
 def _button_dates(widget: _Node) -> list[str]:
     return [
-        text
-        for button in _walk(widget)
+        line
+        for button in _widget_nodes(widget)
         if button.tag == "button"
-        for span in _walk(button)
-        if span.tag == "span"
-        and _has_class(span, "tsCompact400Small")
-        and (text := _text(span))
-        and DELIVERY_DATE.fullmatch(re.sub(r"^Доставим\s+", "", text, flags=re.IGNORECASE))
+        for span in _widget_nodes(button)
+        if span.tag == "span" and _has_class(span, "tsCompact400Small")
+        for line in _delivery_lines(span)
     ]
+
+
+def _unique_arrival(lines: list[str]) -> str | None:
+    declarations: dict[str, str] = {}
+    for line in lines:
+        if value := _arrival_value(line):
+            declarations.setdefault(value, line)
+        elif _DELIVERY_LABEL.match(line):
+            return None
+    return next(iter(declarations.values())) if len(declarations) == 1 else None
 
 
 def _pickup_locations(widget: _Node) -> list[str]:
     locations: list[str] = []
-    for content in _walk(widget):
+    for content in _widget_nodes(widget):
         if "data-content" not in content.attrs:
             continue
-        nodes = _walk(content)
+        nodes = list(_widget_nodes(content))
         if any(_has_class(n, "tsBodyControl400Small") and _text(n) == "Пункт Ozon •" for n in nodes):
             locations.extend(
                 _text(n) for n in nodes if n.tag == "span" and _has_class(n, "tsBody400Small") and _text(n)
@@ -90,10 +132,4 @@ def delivery_from_document(document: dict[str, Any], sku: str) -> DeliveryEstima
             dates.extend(_button_dates(widget))
         elif name == "webDelivery" and _in_layout(widget, _PDP_WIDGETS):
             dates.extend(_delivery_lines(widget))
-    date = _one(dates)
-    if date:
-        # A relative day followed by its calendar date is a single estimate.
-        value = re.sub(r"\b(?:сегодня|завтра|послезавтра),\s*(?=\d)", "", date, flags=re.IGNORECASE)
-        if len(_DATE_TOKEN.findall(value)) != 1:
-            date = None
-    return DeliveryEstimate(sku=sku, delivery=date, address=_one(locations))
+    return DeliveryEstimate(sku=sku, delivery=_unique_arrival(dates), address=_one(locations))

@@ -70,6 +70,20 @@ def test_observed_date_and_displayed_location(cart: str, date: str, monkeypatch:
         ('<div data-widget="webDelivery">Завтра, 13 декабря</div>', "Завтра, 13 декабря"),
         ('<div data-widget="webDelivery">Доставка <span>завтра</span></div>', "Доставка завтра"),
         ('<div data-widget="webDelivery"><span>Доставка завтра</span><span>Доставка сегодня</span></div>', None),
+        ('<div data-widget="webDelivery"><p>Закажите до 24 декабря</p></div>', None),
+        ('<div data-widget="webDelivery"><p>Закажите до</p><p>24 декабря</p></div>', None),
+        ('<div data-widget="webDelivery"><p>Закажите до <span>24 декабря</span></p></div>', None),
+        ('<div data-widget="webDelivery"><div data-widget="webListReviews">Отзыв от 24 декабря</div></div>', None),
+        (
+            '<div data-widget="webDelivery">Доставим завтра<p data-widget="webListReviews">Сегодня</p></div>',
+            "Доставим завтра",
+        ),
+        ('<div data-widget="webDelivery">Доставка через 2 дня</div>', "Доставка через 2 дня"),
+        (
+            '<div data-widget="webDelivery">Доставим с 24 декабря по 26 декабря</div>',
+            "Доставим с 24 декабря по 26 декабря",
+        ),
+        ('<div data-widget="webDelivery"><p>Доставка</p><p>Завтра</p></div>', "Доставка Завтра"),
         ("", None),
     ],
 )
@@ -85,6 +99,8 @@ def test_matching_and_conflicting_controls(monkeypatch: pytest.MonkeyPatch) -> N
     _check(sticky, DATE, LOCATION, monkeypatch)
     main = markup.replace("webProductMini", "webProductMainWidget").replace("webPdpGrid", "webSale")
     _check(main, DATE, LOCATION, monkeypatch)
+    _check(markup + markup.replace(DATE, "Послезавтра"), DATE, LOCATION, monkeypatch)
+    _check(markup + markup.replace(DATE, "Доставим 24 декабря или позже"), None, LOCATION, monkeypatch)
     _check(markup + markup, DATE, LOCATION, monkeypatch)
     _check(markup + markup.replace(DATE, "Завтра"), None, LOCATION, monkeypatch)
     _check(markup + markup.replace(LOCATION, "Другой пункт"), DATE, None, monkeypatch)

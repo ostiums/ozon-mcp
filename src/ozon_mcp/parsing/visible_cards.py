@@ -27,11 +27,13 @@ _SKIP_TAGS: Final = frozenset({"script", "style", "noscript", "template", "ifram
 _VOID_TAGS: Final = frozenset({"area", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "wbr"})
 _TITLE_CLASS: Final = "tsBody500Medium"
 _PRICE_CLASS: Final = "tsHeadline500Medium"
+RELATIVE_DAY: Final = r"сегодня|завтра|послезавтра"
+CALENDAR_DATE: Final = (
+    r"(?:[1-9]|[12][0-9]|3[01])\s+(?:января|февраля|марта|апреля|мая|июня|июля|"
+    r"августа|сентября|октября|ноября|декабря)"
+)
 DELIVERY_DATE: Final = re.compile(
-    r"сегодня|завтра|послезавтра|за\s+(?:час|\d+\s+минут[уы]?)|"
-    r"(?:с\s+)?(?:[1-9]|[12][0-9]|3[01])\s+(?:января|февраля|марта|апреля|мая|июня|июля|"
-    r"августа|сентября|октября|ноября|декабря)",
-    re.IGNORECASE,
+    rf"{RELATIVE_DAY}|за\s+(?:час|\d+\s+минут[уы]?)|(?:с\s+)?{CALENDAR_DATE}", re.IGNORECASE
 )
 # Both observed layouts; each grid is a strict descendant of the paginator.
 PUBLIC_PAGINATOR: Final = 'div[data-widget="infiniteVirtualPaginator"]'
