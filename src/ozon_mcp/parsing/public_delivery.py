@@ -19,7 +19,7 @@ from ozon_mcp.parsing.visible_cards import (
 )
 
 _PAGE_LAYOUT = {"blockVertical", "wallpaper", "container", "row", "column"}
-_PDP_WIDGETS = _PAGE_LAYOUT | {
+PDP_LAYOUT_WIDGETS = _PAGE_LAYOUT | {
     "webProductMini",
     "webPdpGrid",
     "webProductMainWidget",
@@ -168,8 +168,8 @@ def delivery_from_document(document: dict[str, Any], sku: str) -> DeliveryEstima
         name = widget.attrs.get("data-widget")
         if name == "addressBookBarWeb" and _in_layout(widget, _ADDRESS_WIDGETS):
             locations.extend(_destination_locations(widget))
-        elif name == "webAddToCart" and _in_layout(widget, _PDP_WIDGETS):
+        elif name == "webAddToCart" and _in_layout(widget, PDP_LAYOUT_WIDGETS):
             dates.extend(_button_dates(widget))
-        elif name == "webDelivery" and _in_layout(widget, _PDP_WIDGETS):
+        elif name == "webDelivery" and _in_layout(widget, PDP_LAYOUT_WIDGETS):
             dates.extend(_delivery_lines(widget))
     return DeliveryEstimate(sku=sku, delivery=_unique_arrival(dates), address=_one(locations))
