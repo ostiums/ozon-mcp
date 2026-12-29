@@ -33,7 +33,10 @@ async def set_cart_quantity(
     at the time of the check. If `ok=false`, `detail` explains the refusal,
     reports the observed quantity or says the outcome is unknown.
     Check get_cart() before retrying an uncertain write.
-    An unresolved add blocks retries while the SKU is absent, even for zero.
+    An uncertain add blocks retries for the missing SKU in this profile for
+    up to 120 seconds, even for zero. Follow the retry time in `detail`.
+    If a completed add leaves the SKU absent, check availability and the
+    variant SKU. You can retry immediately.
     Use select_cart_items() to choose items for checkout.
     """
     return await run_blocking(lambda: cart.set_cart_quantity(sku, quantity))

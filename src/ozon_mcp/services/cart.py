@@ -1,5 +1,8 @@
 """Read the whole cart and use its line controls for existing products."""
 
+import math
+import os
+import time
 from pathlib import Path
 from typing import Any, Final
 
@@ -18,6 +21,7 @@ from ozon_mcp.utils.serde import dumps
 # The header states the cart's real size on this tab.
 _CART_TAB: Final = "Корзина"
 _MAX_CART_PAGES: Final = 30
+_PENDING_ADD_SECONDS: Final = 120
 _TRANSPORT_ERRORS: Final = (OSError, RuntimeError, PlaywrightError)
 _READ_ERRORS: Final = (*_TRANSPORT_ERRORS, AttributeError, KeyError, TypeError, ValueError)
 
@@ -108,7 +112,24 @@ def set_cart_quantity(sku: str, quantity: int) -> WriteResult:
         return WriteResult(ok=False, detail="Could not access local cart retry state. Check the cart before retrying.")
 
 
+def _pending_wait(pending: Path, read_started: float) -> int | None:
+    try:
+        started = pending.lstat().st_mtime
+    except FileNotFoundError:
+        return None
+    if started > read_started:
+        # A clock rollback must not turn a short guard into an indefinite one.
+        started = read_started
+        os.utime(pending, (started, started), follow_symlinks=False)
+    deadline = started + _PENDING_ADD_SECONDS
+    if read_started >= deadline:
+        pending.unlink()
+        return None
+    return max(0, math.ceil(deadline - time.time()))
+
+
 def _set_locked_quantity(sku: str, quantity: int, pending: Path) -> WriteResult:
+    read_started = time.time()
     try:
         line = _read_line(sku)
     except _READ_ERRORS as error:
@@ -116,8 +137,13 @@ def _set_locked_quantity(sku: str, quantity: int, pending: Path) -> WriteResult:
         return WriteResult(ok=False, detail=f"{code}Could not read the complete cart. No change was sent.")
     if line is not None:
         pending.unlink(missing_ok=True)
-    elif pending.exists(follow_symlinks=False):
-        return WriteResult(ok=False, detail=f"{_observed(sku, line)} The previous add's outcome is unknown.")
+    elif (wait := _pending_wait(pending, read_started)) is not None:
+        unit = "second" if wait == 1 else "seconds"
+        retry = f"Retry in {wait} {unit}." if wait else "Retry now."
+        return WriteResult(
+            ok=False,
+            detail=f"{_observed(sku, line)} The previous add's outcome is unknown. {retry}",
+        )
     if (line.current if line else 0) == quantity:
         return WriteResult()
     command = line.command(quantity) if line else None
@@ -142,9 +168,9 @@ def _verify_quantity(sku: str, quantity: int, *, status: object, pending: Path |
     except _READ_ERRORS:
         return WriteResult(ok=False, detail=f"Outcome unknown for SKU {sku}. Check the cart before retrying.")
     matched = (found.current if found else 0) == quantity
+    completed = type(status) is int and 200 <= status < 300 and status != 202
     refused = type(status) is int and 400 <= status < 500 and status != 408
-    unresolved_add = pending is not None and found is None and not refused
-    if pending is not None and not unresolved_add:
+    if pending is not None and (found is not None or completed or refused):
         try:
             pending.unlink()
         except OSError:
@@ -152,8 +178,12 @@ def _verify_quantity(sku: str, quantity: int, *, status: object, pending: Path |
     if matched:
         return WriteResult()
     detail = f"{_observed(sku, found)} Requested {quantity}."
-    completed = type(status) is int and 200 <= status < 300 and status != 202
-    if unresolved_add or not (completed or refused):
+    if completed and pending is not None and found is None:
+        detail += (
+            " The product may be out of stock or not orderable."
+            " For apparel, use the variant SKU from product_details()."
+        )
+    elif not (completed or refused):
         detail += " The final outcome is unknown. Check the cart before retrying."
     return WriteResult(ok=False, detail=detail)
 
