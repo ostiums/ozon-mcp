@@ -114,6 +114,20 @@ def test_public_dispatch_avoids_curl_bootstrap_and_cookie_sync(monkeypatch: pyte
     session._context.add_cookies.assert_not_called()
 
 
+def test_browser_cart_add_uses_http_status_over_json_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ozon_mcp.session.transport.get_settings", lambda: OzonSettings(storefront="public"))
+    page = owned_page(HOME_URL)
+    page.evaluate.return_value = {"status": 202, "text": '{"_httpStatus":400}'}
+    monkeypatch.setattr("ozon_mcp.session.transport.AsyncPage", lambda _: page)
+    session = OzonSession()
+    session._ensure_browser = Mock()
+    session._browser_is_signed_in = Mock(return_value=True)
+    session._page = Mock()
+    session._page.is_closed.return_value = False
+    session._page._sync.side_effect = asyncio.run
+    assert session.action("v2/addToCart", [{"id": 123, "quantity": 1}])["_httpStatus"] == 202
+
+
 def test_signed_out_public_account_does_not_restore_or_request(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("ozon_mcp.session.transport.get_settings", lambda: OzonSettings(storefront="public"))
     session = OzonSession()

@@ -13,8 +13,10 @@ from typing import Any, override
 import pytest
 
 from ozon_mcp.errors import RateLimitedError, UpstreamError
+from ozon_mcp.services import cart
 from ozon_mcp.session.transport import OzonSession
 from ozon_mcp.utils.serde import dumps
+from support import FakeSession, page
 
 
 class _Response:
@@ -74,6 +76,20 @@ def test_a_served_page_comes_back_parsed() -> None:
     page = session.fetch("/my/orderlist")
     assert page["widgetStates"]
     assert page["_httpStatus"] == 200
+
+
+def test_accepted_add_cannot_be_retried_on_a_json_refusal(session: FakeSession, writes_on: None) -> None:
+    transport = _Session(_Http(_Response(202, '{"_httpStatus":400}')))
+    session.pages["/cart"] = page(header={"name": "Корзина", "count": 0})
+    session.actions["v2/addToCart"] = lambda: transport.action(*session.performed[-1])
+    assert not cart.set_cart_quantity("123", 1).ok
+    assert not cart.set_cart_quantity("123", 1).ok
+    assert transport._http.calls == 1
+
+
+def test_other_actions_keep_their_json_status() -> None:
+    session = _Session(_Http(_Response(200, '{"_httpStatus":400}')))
+    assert session.action("cancelOrder", {})["_httpStatus"] == 400
 
 
 def test_a_server_error_raises_instead_of_answering_empty() -> None:

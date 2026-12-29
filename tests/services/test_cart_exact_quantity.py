@@ -161,6 +161,21 @@ def test_unreliable_cart_never_authorizes_a_write(
     assert not session.posted
 
 
+@pytest.mark.parametrize("split", ["{", "[]", "null", "{}", '{"cartItems":null}', '{"cartItems":{}}'])
+@pytest.mark.parametrize("target", [0, 1])
+def test_malformed_split_cannot_prove_absence(session: FakeSession, writes_on: None, split: str, target: int) -> None:
+    broken = _cart()
+    broken["widgetStates"]["cartSplit-2"] = split
+    session.pages["/cart"] = lambda: broken if target or session.posted else _cart(_line())
+    result = cart.set_cart_quantity("123", target)
+    assert not result.ok
+    assert not session.performed
+    assert len(session.posted) == (1 if target == 0 else 0)
+    if target == 0:
+        assert "unknown" in (result.detail or "")
+    assert cart.get_cart().item_count == 0
+
+
 @pytest.mark.parametrize(
     ("target", "action"),
     [
