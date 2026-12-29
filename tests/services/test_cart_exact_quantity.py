@@ -52,7 +52,12 @@ async def test_retry_while_cancelled_call_still_runs_adds_only_once(
 
 
 def _action(name: str, **params: Any) -> dict[str, Any]:
-    return {"link": "/cart", "params": {"postBody": dumps({"name": name, "params": dumps(params)})}}
+    return {
+        "id": "changeQuantity" if name == "changeItemQuantity" else "removeCartSplit",
+        "behavior": "BEHAVIOR_TYPE_REFRESH",
+        "link": "/cart",
+        "params": {"postBody": dumps({"name": name, "params": dumps(params)})},
+    }
 
 
 def _line(current: int = 2) -> dict[str, Any]:
@@ -185,6 +190,7 @@ def test_malformed_split_cannot_prove_absence(session: FakeSession, writes_on: N
         (1, _action("changeItemQuantity", item=456, quantity="{qty}")),
         (1, _action("changeItemQuantity", item=123, quantity="{qty}", items=["456"])),
         (1, _action("changeItemQuantity", item=123, quantity="3")),
+        (1, _action("changeItemQuantity", item=123, quantity="{qty}") | {"id": "changeCheckbox"}),
         (1, _action("changeItemQuantity", item=123, quantity="{qty}") | {"link": "/checkout"}),
         (0, _action("selectItems", items=["123"])),
         (0, _action("deleteItems", items=["456"])),

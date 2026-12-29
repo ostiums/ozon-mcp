@@ -59,11 +59,10 @@ def _read_cart(*, lines: dict[str, CartLine] | None = None) -> Cart:
         fresh: list[CartItem] = []
         for following in next_pages(data):
             page_data = session.fetch(following, backend="entrypoint")
-            if lines is not None and declared_count(page_data, tab=_CART_TAB, strict=True) not in {
-                None,
-                cart.total_items,
-            }:
-                raise ValueError("Cart size changed during pagination")
+            if lines is not None:
+                total = declared_count(page_data, tab=_CART_TAB, strict=True)
+                if total is not None and total != cart.total_items:
+                    raise ValueError("Cart size changed during pagination")
             page = parse_cart(page_data, lines=lines)
             fresh = [item for item in page.items if item.id and item.id not in seen]
             if fresh:
@@ -122,12 +121,12 @@ def _set_locked_quantity(sku: str, quantity: int, pending: Path) -> WriteResult:
     if (line.current if line else 0) == quantity:
         return WriteResult()
     command = line.command(quantity) if line else None
-    if line and command is None:
-        return WriteResult(ok=False, detail=f"{_observed(sku, line)} No safe control for quantity {quantity}.")
     if line is None:
         pending.touch(mode=0o600, exist_ok=False)
+    elif command is None:
+        return WriteResult(ok=False, detail=f"{_observed(sku, line)} No safe control for quantity {quantity}.")
     try:
-        if command is None:
+        if line is None:
             reply = get_session().action("v2/addToCart", [{"id": int(sku), "quantity": quantity}])
         else:
             reply = get_session().post_page("/cart", command)
@@ -144,7 +143,8 @@ def _verify_quantity(sku: str, quantity: int, *, status: object, pending: Path |
         return WriteResult(ok=False, detail=f"Outcome unknown for SKU {sku}. Check the cart before retrying.")
     matched = (found.current if found else 0) == quantity
     refused = type(status) is int and 400 <= status < 500 and status != 408
-    if pending is not None and (found is not None or refused):
+    unresolved_add = pending is not None and found is None and not refused
+    if pending is not None and not unresolved_add:
         try:
             pending.unlink()
         except OSError:
@@ -153,7 +153,7 @@ def _verify_quantity(sku: str, quantity: int, *, status: object, pending: Path |
         return WriteResult()
     detail = f"{_observed(sku, found)} Requested {quantity}."
     completed = type(status) is int and 200 <= status < 300 and status != 202
-    if not refused and (not completed or (pending is not None and found is None)):
+    if unresolved_add or not (completed or refused):
         detail += " The final outcome is unknown. Check the cart before retrying."
     return WriteResult(ok=False, detail=detail)
 
