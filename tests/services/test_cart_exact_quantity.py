@@ -1,5 +1,7 @@
 import asyncio
+import os
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -328,7 +330,6 @@ def test_preflight_reports_only_the_domain_code(session: FakeSession, writes_on:
         _lost_reply,
         {},
         {"_httpStatus": 0},
-        {"_httpStatus": 200},
         {"_httpStatus": 202},
         {"_httpStatus": 302},
         {"_httpStatus": 408},
@@ -337,7 +338,7 @@ def test_preflight_reports_only_the_domain_code(session: FakeSession, writes_on:
         {"_httpStatus": -1},
     ],
 )
-def test_unresolved_add_blocks_retries_until_visible(session: FakeSession, writes_on: None, reply: Any) -> None:
+def test_unresolved_add_blocks_immediate_retries(session: FakeSession, writes_on: None, reply: Any) -> None:
     session.pages["/cart"] = _cart()
     session.actions["v2/addToCart"] = reply
     first = cart.set_cart_quantity("123", 1)
@@ -349,11 +350,86 @@ def test_unresolved_add_blocks_retries_until_visible(session: FakeSession, write
         assert not retry.ok
         assert "unknown" in (retry.detail or "")
         assert "0" in (retry.detail or "")
+        assert "second" in (retry.detail or "")
     assert len(session.performed) == 1
 
     session.pages["/cart"] = _cart(_line(1))
     assert cart.set_cart_quantity("123", 1).ok
     session.pages["/cart"] = _cart()
+    assert cart.set_cart_quantity("123", 0).ok
+    assert len(session.performed) == 1
+
+
+@pytest.mark.parametrize("status", [200, 201])
+def test_completed_add_with_verified_absence_explains_how_to_retry(
+    session: FakeSession, writes_on: None, status: int
+) -> None:
+    session.pages["/cart"] = _cart()
+    session.actions["v2/addToCart"] = {"_httpStatus": status}
+    result = cart.set_cart_quantity("123", 1)
+    assert not result.ok
+    detail = result.detail or ""
+    assert "unknown" not in detail
+    assert "out of stock" in detail
+    assert "not orderable" in detail
+    assert "apparel" in detail
+    assert "variant SKU" in detail
+    assert "product_details" in detail
+
+    session.pages["/cart"] = lambda: _cart(_line(1)) if len(session.performed) == 2 else _cart()
+    assert cart.set_cart_quantity("123", 1).ok
+    assert len(session.performed) == 2
+
+
+def test_interrupted_add_requires_a_complete_read_started_after_expiry(
+    session: FakeSession, writes_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def interrupt() -> dict[str, Any]:
+        raise asyncio.CancelledError
+
+    session.pages["/cart"] = _cart()
+    session.actions["v2/addToCart"] = interrupt
+    with pytest.raises(asyncio.CancelledError):
+        cart.set_cart_quantity("123", 1)
+    started = next(tmp_path.rglob("*.pending")).stat().st_mtime
+    now = started + 60.25
+    monkeypatch.setattr(time, "time", lambda: now)
+    retry = cart.set_cart_quantity("123", 0)
+    assert not retry.ok
+    assert "in 60 seconds" in (retry.detail or "")
+
+    def slow_read() -> dict[str, Any]:
+        nonlocal now
+        now = started + 120
+        return _cart()
+
+    now = started + 119.5
+    session.pages["/cart"] = slow_read
+    retry = cart.set_cart_quantity("123", 1)
+    assert not retry.ok
+    assert "Retry now" in (retry.detail or "")
+    session.pages["/cart"] = page(header={"name": "Корзина", "count": 1})
+    assert not cart.set_cart_quantity("123", 1).ok
+    assert len(session.performed) == 1
+
+    session.pages["/cart"] = lambda: _cart(_line(1)) if len(session.performed) == 2 else _cart()
+    session.actions["v2/addToCart"] = {"_httpStatus": 200}
+    assert cart.set_cart_quantity("123", 1).ok
+    assert len(session.performed) == 2
+
+
+def test_future_marker_blocks_at_most_one_window(
+    session: FakeSession, writes_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session.pages["/cart"] = _cart()
+    session.actions["v2/addToCart"] = {"_httpStatus": 202}
+    assert not cart.set_cart_quantity("123", 1).ok
+    marker = next(tmp_path.rglob("*.pending"))
+    now = marker.stat().st_mtime
+    os.utime(marker, (now + 3600, now + 3600))
+    monkeypatch.setattr(time, "time", lambda: now)
+    assert not cart.set_cart_quantity("123", 0).ok
+    now += 120
     assert cart.set_cart_quantity("123", 0).ok
     assert len(session.performed) == 1
 

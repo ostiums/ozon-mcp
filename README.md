@@ -147,9 +147,15 @@ check. For `ok=false`, `detail` explains the refusal or reports the observed
 quantity. If `detail` says the outcome is unknown, check `get_cart` before
 retrying.
 
-An add can take effect late. While the outcome is unknown and the SKU is
-absent, the tool refuses retries for that SKU in the same local profile,
-even for zero. This can last indefinitely if the add never takes effect.
+An add can take effect late. If the outcome is unknown and the SKU is absent,
+`set_cart_quantity` blocks retries in the same local profile for up to 120
+seconds from the add, even for zero. A blocked retry reports how long to wait
+in `detail`. It does not restart the timer. The tool can act sooner if it sees
+the SKU. Otherwise it must read the full cart again after the wait.
+
+If the add completes and the full cart still lacks the SKU, you can retry
+immediately. The product may be out of stock or not orderable. For apparel,
+use the variant SKU for the chosen size from `product_details`.
 
 **The cart ticks are the order.** `get_checkout` reports nothing orderable until
 something is ticked, and it orders exactly what is ticked — so "buy these two"
