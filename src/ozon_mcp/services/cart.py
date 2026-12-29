@@ -131,17 +131,17 @@ def _set_locked_quantity(sku: str, quantity: int, pending: Path) -> WriteResult:
         status = reply.get("_httpStatus")
     except _TRANSPORT_ERRORS:
         status = 0
-    completed = type(status) is int and (200 <= status < 300 or 400 <= status < 500) and status not in {202, 408}
-    return _verify_quantity(sku, quantity, uncertain=not completed, pending=pending if line is None else None)
+    return _verify_quantity(sku, quantity, status=status, pending=pending if line is None else None)
 
 
-def _verify_quantity(sku: str, quantity: int, *, uncertain: bool, pending: Path | None) -> WriteResult:
+def _verify_quantity(sku: str, quantity: int, *, status: object, pending: Path | None) -> WriteResult:
     try:
         found = _read_line(sku)
     except _READ_ERRORS:
         return WriteResult(ok=False, detail=f"Outcome unknown for SKU {sku}. Check the cart before retrying.")
     matched = (found.current if found else 0) == quantity
-    if pending is not None and (found is not None or not uncertain):
+    refused = type(status) is int and 400 <= status < 500 and status != 408
+    if pending is not None and (found is not None or refused):
         try:
             pending.unlink()
         except OSError:
@@ -149,7 +149,8 @@ def _verify_quantity(sku: str, quantity: int, *, uncertain: bool, pending: Path 
     if matched:
         return WriteResult()
     detail = f"{_observed(sku, found)} Requested {quantity}."
-    if uncertain:
+    completed = type(status) is int and 200 <= status < 300 and status != 202
+    if not refused and (not completed or (pending is not None and found is None)):
         detail += " The final outcome is unknown. Check the cart before retrying."
     return WriteResult(ok=False, detail=detail)
 

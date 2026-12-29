@@ -300,6 +300,7 @@ def test_preflight_reports_only_the_domain_code(session: FakeSession, writes_on:
         _lost_reply,
         {},
         {"_httpStatus": 0},
+        {"_httpStatus": 200},
         {"_httpStatus": 202},
         {"_httpStatus": 302},
         {"_httpStatus": 408},
