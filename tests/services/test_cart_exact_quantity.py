@@ -77,7 +77,7 @@ def _line(current: int = 2) -> dict[str, Any]:
 def test_change_uses_only_the_matching_second_page_control(session: FakeSession, writes_on: None, target: int) -> None:
     other = {"product": {"id": "456"}, "checkbox": {"isChecked": True}, "controls": {"quantity": {"current": 1}}}
     session.pages = {
-        "/cart?next": lambda: _cart(_line(target if session.posted else 2)),
+        "/cart?next": lambda: page(cartSplit={"cartItems": [_line(target if session.posted else 2)]}),
         "/cart": page(
             header={"tabs": [{"name": "Корзина", "count": 2}]},
             cartSplit={"cartItems": [other]},
@@ -91,6 +91,32 @@ def test_change_uses_only_the_matching_second_page_control(session: FakeSession,
         ("/cart", {"name": "changeItemQuantity", "params": dumps({"item": 123, "quantity": str(target)})})
     ]
     assert "postBody" not in cart.get_cart().model_dump_json()
+
+
+@pytest.mark.parametrize("target", [0, 1])
+def test_conflicting_page_counts_cannot_prove_absence(session: FakeSession, writes_on: None, target: int) -> None:
+    first = page(
+        header={"name": "Корзина", "count": 2},
+        cartSplit={"cartItems": [{"product": {"id": "456"}}]},
+        paginator={"nextPage": "/cart?second"},
+    )
+    session.pages = {
+        "/cart?second": page(
+            header={"name": "Корзина", "count": 3},
+            cartSplit={"cartItems": [{"product": {"id": "789"}}]},
+            paginator={"nextPage": "/cart?third"},
+        ),
+        "/cart?third": page(cartSplit={"cartItems": [_line()]}),
+        "/cart": lambda: first if target or session.posted else _cart(_line()),
+    }
+    result = cart.set_cart_quantity("123", target)
+    assert not result.ok
+    assert not session.performed
+    if target == 0:
+        assert len(session.posted) == 1
+        assert "unknown" in (result.detail or "")
+    else:
+        assert not session.posted
 
 
 @pytest.mark.parametrize("picker", [True, False])
@@ -120,6 +146,7 @@ def test_sku_aliases_cannot_trigger_an_add(session: FakeSession, writes_on: None
     [
         page(cartSplit={"cartItems": []}),
         page(header={"name": "Корзина", "count": False}),
+        page(header={"tabs": [{"name": "Корзина", "count": 0}, {"name": "Корзина", "count": 1}]}),
         page(header={"name": "Корзина", "count": 2}, cartSplit={"cartItems": [_line()]}),
         _cart(_line(), _line()),
         _cart({"product": {}}),

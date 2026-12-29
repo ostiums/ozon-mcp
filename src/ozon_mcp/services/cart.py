@@ -49,7 +49,7 @@ def _read_cart(*, lines: dict[str, CartLine] | None = None) -> Cart:
     session = get_session()
     data = session.fetch("/cart")
     cart = parse_cart(data, lines=lines)
-    cart.total_items = declared_count(data, tab=_CART_TAB)
+    cart.total_items = declared_count(data, tab=_CART_TAB, strict=lines is not None)
     seen = {item.id for item in cart.items}
     for _ in range(_MAX_CART_PAGES):
         if cart.total_items is not None and len(cart.items) >= cart.total_items:
@@ -57,6 +57,11 @@ def _read_cart(*, lines: dict[str, CartLine] | None = None) -> Cart:
         fresh: list[CartItem] = []
         for following in next_pages(data):
             page_data = session.fetch(following, backend="entrypoint")
+            if lines is not None and declared_count(page_data, tab=_CART_TAB, strict=True) not in {
+                None,
+                cart.total_items,
+            }:
+                raise ValueError("Cart size changed during pagination")
             page = parse_cart(page_data, lines=lines)
             fresh = [item for item in page.items if item.id and item.id not in seen]
             if fresh:

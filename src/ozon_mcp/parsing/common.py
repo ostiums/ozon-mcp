@@ -246,18 +246,26 @@ def next_page(data: dict[str, Any]) -> str | None:
     return next(iter(next_pages(data)), None)
 
 
-def declared_count(data: dict[str, Any], *, tab: str) -> int | None:
+def declared_count(data: dict[str, Any], *, tab: str, strict: bool = False) -> int | None:
     """How many entries Ozon says the list has.
 
     The page states it in its own header — the cart tab carries ``count`` — and
     that number is what tells a short read from a complete one: pages arrive
     four at a time and a walk that stops early looks exactly like a small cart.
     """
+    total = None
     for state in widgets_all(data, "header"):
         for node in walk(state):
-            if node.get("name") == tab and type(node.get("count")) is int:
-                return int(node["count"])
-    return None
+            if node.get("name") != tab or "count" not in node:
+                continue
+            count = node["count"]
+            if strict and (type(count) is not int or (total is not None and count != total)):
+                raise ValueError("Invalid or conflicting list totals")
+            if type(count) is int:
+                if not strict:
+                    return count
+                total = count
+    return total
 
 
 def declared_counter(data: dict[str, Any], widget_name: str) -> int | None:
