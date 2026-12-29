@@ -78,8 +78,14 @@ def test_a_served_page_comes_back_parsed() -> None:
     assert page["_httpStatus"] == 200
 
 
-def test_accepted_add_cannot_be_retried_on_a_json_refusal(session: FakeSession, writes_on: None) -> None:
-    transport = _Session(_Http(_Response(202, '{"_httpStatus":400}')))
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [(202, '{"_httpStatus":400}'), (200, "not json"), (204, "")],
+)
+def test_an_uncertain_add_cannot_be_retried_immediately(
+    session: FakeSession, writes_on: None, status: int, body: str
+) -> None:
+    transport = _Session(_Http(_Response(status, body)))
     session.pages["/cart"] = page(header={"name": "Корзина", "count": 0})
     session.actions["v2/addToCart"] = lambda: transport.action(*session.performed[-1])
     assert not cart.set_cart_quantity("123", 1).ok
