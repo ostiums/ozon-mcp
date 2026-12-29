@@ -7,6 +7,8 @@ imported name pointing at the real thing.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
 
 from ozon_mcp.services import (
@@ -20,14 +22,19 @@ from ozon_mcp.services import (
     selections,
     session as session_service,
 )
+from ozon_mcp.session import shared_browser
 from ozon_mcp.settings import get_settings
 from support import FakeSession
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 _SERVICE_MODULES = (cart, catalog, checkout, favorites, finance, monitoring, orders, selections, session_service)
 
 
 @pytest.fixture
-def session(monkeypatch: pytest.MonkeyPatch) -> FakeSession:
+def session(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeSession:
+    monkeypatch.setattr(shared_browser, "_RUNTIME_PARENT", tmp_path)
     fake = FakeSession()
     for module in _SERVICE_MODULES:
         if hasattr(module, "get_session"):

@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -241,15 +242,6 @@ def test_lost_add_reply_requires_readback(
         assert expected in (result.detail or "")
 
 
-@pytest.mark.parametrize("status", [0, 503])
-def test_failed_http_reply_and_absent_sku_are_uncertain(session: FakeSession, writes_on: None, status: int) -> None:
-    session.pages["/cart"] = _cart()
-    session.actions["v2/addToCart"] = {"_httpStatus": status}
-    result = cart.set_cart_quantity("123", 1)
-    assert not result.ok
-    assert "unknown" in (result.detail or "")
-
-
 def test_delete_only_line_cannot_be_added_again(session: FakeSession, writes_on: None) -> None:
     item = _line()
     del item["controls"]["quantity"]
@@ -300,3 +292,100 @@ def test_preflight_reports_only_the_domain_code(session: FakeSession, writes_on:
     assert "private message" not in (result.detail or "")
     assert not session.performed
     assert not session.posted
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _lost_reply,
+        {},
+        {"_httpStatus": 0},
+        {"_httpStatus": 202},
+        {"_httpStatus": 302},
+        {"_httpStatus": 408},
+        {"_httpStatus": 503},
+        {"_httpStatus": "200"},
+        {"_httpStatus": -1},
+    ],
+)
+def test_unresolved_add_blocks_retries_until_visible(session: FakeSession, writes_on: None, reply: Any) -> None:
+    session.pages["/cart"] = _cart()
+    session.actions["v2/addToCart"] = reply
+    first = cart.set_cart_quantity("123", 1)
+    assert not first.ok
+    assert "unknown" in (first.detail or "")
+
+    for target in (1, 0):
+        retry = cart.set_cart_quantity("123", target)
+        assert not retry.ok
+        assert "unknown" in (retry.detail or "")
+        assert "0" in (retry.detail or "")
+    assert len(session.performed) == 1
+
+    session.pages["/cart"] = _cart(_line(1))
+    assert cart.set_cart_quantity("123", 1).ok
+    session.pages["/cart"] = _cart()
+    assert cart.set_cart_quantity("123", 0).ok
+    assert len(session.performed) == 1
+
+
+def test_incomplete_readback_keeps_add_pending(session: FakeSession, writes_on: None) -> None:
+    session.pages["/cart"] = lambda: page() if len(session.fetched) == 2 else _cart()
+    session.actions["v2/addToCart"] = {"_httpStatus": 200}
+    assert not cart.set_cart_quantity("123", 1).ok
+    assert not cart.set_cart_quantity("123", 1).ok
+    assert len(session.performed) == 1
+
+
+def test_complete_refusal_allows_retry(session: FakeSession, writes_on: None) -> None:
+    session.pages["/cart"] = _cart()
+    session.actions["v2/addToCart"] = {"_httpStatus": 400}
+    assert not cart.set_cart_quantity("123", 1).ok
+    session.pages["/cart"] = lambda: _cart(_line(1)) if len(session.performed) == 2 else _cart()
+    assert cart.set_cart_quantity("123", 1).ok
+    assert len(session.performed) == 2
+
+
+def test_pending_add_is_specific_to_profile_and_sku(
+    session: FakeSession, writes_on: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    session.pages["/cart"] = _cart()
+    session.actions["v2/addToCart"] = _lost_reply
+    for profile, sku in (("a", "123"), ("a", "456"), ("b", "123"), ("a", "123")):
+        monkeypatch.setattr(cart.get_settings(), "profile_dir", tmp_path / profile)
+        assert not cart.set_cart_quantity(sku, 1).ok
+    assert [body[0]["id"] for _, body in session.performed] == [123, 456, 123]
+
+
+def test_competing_caller_cannot_read_until_verification_finishes(session: FakeSession, writes_on: None) -> None:
+    def read() -> dict[str, Any]:
+        session.pages["/cart"] = _cart()
+        contender = cart.set_cart_quantity("123", 1)
+        assert not contender.ok
+        assert "busy" in (contender.detail or "")
+        session.pages["/cart"] = read
+        return _cart(_line(1)) if session.performed else _cart()
+
+    session.pages["/cart"] = read
+    assert cart.set_cart_quantity("123", 1).ok
+    assert session.fetched == ["/cart", "/cart"]
+    assert len(session.performed) == 1
+
+
+@pytest.mark.parametrize("operation", ["touch", "unlink"])
+def test_failed_retry_storage_prevents_dispatch_or_reports_readback(
+    session: FakeSession, writes_on: None, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    def unavailable(*args: Any, **kwargs: Any) -> None:
+        raise PermissionError("private message")
+
+    session.pages["/cart"] = lambda: _cart(_line(4)) if session.performed else _cart()
+    monkeypatch.setattr(Path, operation, unavailable)
+    result = cart.set_cart_quantity("123", 1)
+    assert not result.ok
+    assert "private message" not in (result.detail or "")
+    if operation == "touch":
+        assert not session.performed
+    else:
+        assert len(session.performed) == 1
+        assert "4" in (result.detail or "")

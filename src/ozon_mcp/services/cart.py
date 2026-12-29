@@ -1,5 +1,6 @@
 """Read the whole cart and use its line controls for existing products."""
 
+from pathlib import Path
 from typing import Any, Final
 
 from playwright.sync_api import Error as PlaywrightError
@@ -10,6 +11,7 @@ from ozon_mcp.models.cart import Cart, CartItem
 from ozon_mcp.models.common import WriteResult
 from ozon_mcp.parsing.cart import CartLine, parse_cart, valid_sku
 from ozon_mcp.parsing.common import declared_count, next_pages
+from ozon_mcp.session.shared_browser import cart_lock
 from ozon_mcp.settings import get_settings
 from ozon_mcp.utils.serde import dumps
 
@@ -96,33 +98,55 @@ def set_cart_quantity(sku: str, quantity: int) -> WriteResult:
     if not valid_sku(sku) or type(quantity) is not int or not 0 <= quantity <= 999:
         return WriteResult(ok=False, detail="Use a positive decimal SKU and a quantity from 0 to 999.")
     try:
+        with cart_lock(get_settings().profile_dir) as base:
+            if base is None:
+                return WriteResult(ok=False, detail="Cart is busy. Retry when the other quantity change finishes.")
+            return _set_locked_quantity(sku, quantity, base.with_suffix(f".cart.{sku}.pending"))
+    except OSError:
+        return WriteResult(ok=False, detail="Could not access local cart retry state. Check the cart before retrying.")
+
+
+def _set_locked_quantity(sku: str, quantity: int, pending: Path) -> WriteResult:
+    try:
         line = _read_line(sku)
     except _READ_ERRORS as error:
         code = f"[{error.code}] " if isinstance(error, OzonError) else ""
         return WriteResult(ok=False, detail=f"{code}Could not read the complete cart. No change was sent.")
+    if line is not None:
+        pending.unlink(missing_ok=True)
+    elif pending.exists(follow_symlinks=False):
+        return WriteResult(ok=False, detail=f"{_observed(sku, line)} The previous add's outcome is unknown.")
     if (line.current if line else 0) == quantity:
         return WriteResult()
     command = line.command(quantity) if line else None
     if line and command is None:
         return WriteResult(ok=False, detail=f"{_observed(sku, line)} No safe control for quantity {quantity}.")
+    if line is None:
+        pending.touch(mode=0o600, exist_ok=False)
     try:
         if command is None:
             reply = get_session().action("v2/addToCart", [{"id": int(sku), "quantity": quantity}])
         else:
             reply = get_session().post_page("/cart", command)
-        status = reply.get("_httpStatus", 200)
+        status = reply.get("_httpStatus")
     except _TRANSPORT_ERRORS:
         status = 0
-    uncertain = type(status) is not int or status == 0 or status >= 500
-    return _verify_quantity(sku, quantity, uncertain=uncertain)
+    completed = type(status) is int and (200 <= status < 300 or 400 <= status < 500) and status not in {202, 408}
+    return _verify_quantity(sku, quantity, uncertain=not completed, pending=pending if line is None else None)
 
 
-def _verify_quantity(sku: str, quantity: int, *, uncertain: bool) -> WriteResult:
+def _verify_quantity(sku: str, quantity: int, *, uncertain: bool, pending: Path | None) -> WriteResult:
     try:
         found = _read_line(sku)
     except _READ_ERRORS:
         return WriteResult(ok=False, detail=f"Outcome unknown for SKU {sku}. Check the cart before retrying.")
-    if (found.current if found else 0) == quantity:
+    matched = (found.current if found else 0) == quantity
+    if pending is not None and (found is not None or not uncertain):
+        try:
+            pending.unlink()
+        except OSError:
+            return WriteResult(ok=matched, detail=f"{_observed(sku, found)} Could not clear the local pending add.")
+    if matched:
         return WriteResult()
     detail = f"{_observed(sku, found)} Requested {quantity}."
     if uncertain:
