@@ -16,6 +16,7 @@ the upstream additive behavior is unknown.
 Keep the gate and the entire operation on the existing session worker.
 Retain the matching line's controls across pagination without exposing them
 in tool results. Require a declared count matching distinct valid lines.
+Every present `cartSplit` must decode to an object with a `cartItems` list.
 Absence means zero only on a complete read. Skip an exact match.
 Only add a missing SKU. Validate the cart command, target and quantity
 limits before changing a line. Zero uses its delete control, even on a line
@@ -33,5 +34,7 @@ is absent, refuse retries including zero. If the add never takes effect,
 the marker can remain indefinitely.
 
 This does not coordinate manual edits or independent browser profiles.
-Keep the public schema, dependencies, other mutations and transport unchanged.
+For `v2/addToCart` only, both transports use the actual HTTP status even if
+the response body supplies a conflicting `_httpStatus`. Keep the public
+schema, dependencies and other mutations unchanged.
 Use synthetic pages and local tests only.

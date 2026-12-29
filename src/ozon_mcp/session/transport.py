@@ -847,6 +847,7 @@ class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser ope
                     status,
                     backend,
                     started,
+                    url=url,
                     allow_client_error=method.upper() != "GET",
                     redirect_detail=redirect_detail,
                 )
@@ -880,7 +881,7 @@ class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser ope
             )
         )
         return self._page_from(
-            response["text"], response["status"], backend, started, allow_client_error=method.upper() != "GET"
+            response["text"], response["status"], backend, started, url=url, allow_client_error=method.upper() != "GET"
         )
 
     def _retry_action(self, status: int, text: str, attempt: int, attempts: int, backend: Backend) -> str:
@@ -917,6 +918,7 @@ class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser ope
         backend: Backend,
         started: float,
         *,
+        url: str,
         allow_client_error: bool = False,
         redirect_detail: str = "",
     ) -> dict[str, Any]:
@@ -939,7 +941,9 @@ class OzonSession:  # ruff: ignore[too-many-public-methods] - shared browser ope
             data = None
         if 300 <= status < _CLIENT_ERROR or not isinstance(data, dict):
             raise UpstreamError(status, redirect_detail)
-        data.setdefault("_httpStatus", status)
+        # A JSON field must never turn an accepted add into a retryable refusal.
+        if url == ACTION_URL + "v2/addToCart" or "_httpStatus" not in data:
+            data["_httpStatus"] = status
         return data
 
     def fetch(self, path: str, backend: Backend = "composer") -> dict[str, Any]:

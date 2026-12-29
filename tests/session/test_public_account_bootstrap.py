@@ -171,7 +171,9 @@ async def test_real_browser_cold_fetch_and_redirect_refusal() -> None:
         assert redirect == {"status": 302, "text": ""}
         assert HOME_URL + "api/never-follow" not in calls
         with pytest.raises(UpstreamError):
-            OzonSession()._page_from(redirect["text"], redirect["status"], "composer", 0)
+            OzonSession()._page_from(
+                redirect["text"], redirect["status"], "composer", 0, url=COMPOSER_URL + "/redirect"
+            )
         await context.close()
         await browser.close()
 

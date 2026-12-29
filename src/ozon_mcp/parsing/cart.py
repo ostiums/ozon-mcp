@@ -68,12 +68,16 @@ def parse_cart(data: dict[str, Any], *, lines: dict[str, CartLine] | None = None
     """
     items: list[CartItem] = []
     groups: list[str] = []
-    for state in widgets_all(data, "cartSplit"):
-        header = (state.get("header") or {}) if isinstance(state, dict) else {}
+    for split in widgets_all(data, "cartSplit", strict=lines is not None):
+        state = split if isinstance(split, dict) else {}
+        entries = state.get("cartItems")
+        if lines is not None and not isinstance(entries, list):
+            raise ValueError("Invalid cart split")
+        header = state.get("header") or {}
         group = next((t for t in find_all(header, "text") if isinstance(t, str) and t.strip()), None)
         if group and group not in groups:
             groups.append(group)
-        for entry in (state.get("cartItems") if isinstance(state, dict) else None) or []:
+        for entry in entries or []:
             product = entry.get("product") or {}
             controls = entry.get("controls") or {}
             quantity = controls.get("quantity") or {}

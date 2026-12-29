@@ -89,7 +89,7 @@ def widget_with(data: dict[str, Any], prefix: str, *keys: str) -> Any:
     return None
 
 
-def widgets_all(data: dict[str, Any], prefix: str) -> list[Any]:
+def widgets_all(data: dict[str, Any], prefix: str, *, strict: bool = False) -> list[Any]:
     """Parsed states of every widget named ``prefix`` (e.g. each cartSplit — the
     cart is split across «доступны»/«недоступны»).
 
@@ -111,7 +111,8 @@ def widgets_all(data: dict[str, Any], prefix: str) -> list[Any]:
         try:
             bucket.append(loads(raw) if isinstance(raw, str) else raw)
         except (ValueError, TypeError):
-            continue
+            if strict:
+                raise
     return exact or loose
 
 
