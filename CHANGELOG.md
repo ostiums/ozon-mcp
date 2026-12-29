@@ -23,6 +23,7 @@ Notable changes are documented here. The format follows
 
 ### Fixed
 
+- `set_cart_quantity` skips matching quantities and verifies each write against the cart. If verification fails, `detail` reports what the tool saw or says the outcome is unknown. An unresolved add blocks retries for the same missing SKU to prevent duplicates.
 - Supervised stdio retires idle children and bounds unanswered requests while keeping the host connection open. The shared browser owner expires incomplete tab requests and releases a stalled browser after its last client disconnects.
 - Public reads preserve HTTP failure statuses and recognized Chromium network errors. See the [reliability review](docs/reliability-review.md) for reproductions and rollout checks.
 - Login reuses an open browser instead of closing it first, and distinguishes network, access-denied and challenge titles. A network title is not described as a CAPTCHA.

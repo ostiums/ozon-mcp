@@ -26,14 +26,15 @@ async def set_cart_quantity(
     sku: Sku,
     quantity: Annotated[int, Field(ge=0, le=999, description="Desired quantity in the cart; 0 removes the item.")],
 ) -> WriteResult:
-    """[GATED by cart_enabled] Set how many of a product are in the cart.
-    Adding, changing and removing are all this one call: quantity=0 removes.
-    Ozon reports nothing about the outcome, so the cart is read back: `ok=false`
-    with the reason in `detail` means the call was accepted and changed nothing
-    — an out-of-stock product, or an apparel base SKU with no size chosen (use
-    the variant sku from product_details()).
-    Being in the cart is not being in the order: tick it with
-    select_cart_items() before checkout.
+    """[GATED by cart_enabled] Set the exact cart quantity. Zero removes the item.
+    Use the variant SKU from product_details(). If the quantity already
+    matches, the tool skips the write.
+    The tool reads the cart again after each write. `ok=true` confirms a match
+    at the time of the check. If `ok=false`, `detail` explains the refusal,
+    reports the observed quantity or says the outcome is unknown.
+    Check get_cart() before retrying an uncertain write.
+    An unresolved add blocks retries while the SKU is absent, even for zero.
+    Use select_cart_items() to choose items for checkout.
     """
     return await run_blocking(lambda: cart.set_cart_quantity(sku, quantity))
 

@@ -89,7 +89,7 @@ def widget_with(data: dict[str, Any], prefix: str, *keys: str) -> Any:
     return None
 
 
-def widgets_all(data: dict[str, Any], prefix: str) -> list[Any]:
+def widgets_all(data: dict[str, Any], prefix: str, *, strict: bool = False) -> list[Any]:
     """Parsed states of every widget named ``prefix`` (e.g. each cartSplit — the
     cart is split across «доступны»/«недоступны»).
 
@@ -101,9 +101,13 @@ def widgets_all(data: dict[str, Any], prefix: str) -> list[Any]:
     the order Ozon happened to serve them in — so the same card answered with a
     price or with «Стало дешевле», at random.
     """
+    states = data.get("widgetStates") or {}
+    if strict:
+        # A malformed fallback must not invalidate an exact match.
+        states = {key: raw for key, raw in states.items() if key.split("-", 1)[0] == prefix} or states
     exact: list[Any] = []
     loose: list[Any] = []
-    for key, raw in (data.get("widgetStates") or {}).items():
+    for key, raw in states.items():
         name = key.split("-", 1)[0]
         bucket = exact if name == prefix else loose if key.startswith(prefix) else None
         if bucket is None:
@@ -111,7 +115,8 @@ def widgets_all(data: dict[str, Any], prefix: str) -> list[Any]:
         try:
             bucket.append(loads(raw) if isinstance(raw, str) else raw)
         except (ValueError, TypeError):
-            continue
+            if strict:
+                raise
     return exact or loose
 
 
@@ -246,18 +251,26 @@ def next_page(data: dict[str, Any]) -> str | None:
     return next(iter(next_pages(data)), None)
 
 
-def declared_count(data: dict[str, Any], *, tab: str) -> int | None:
+def declared_count(data: dict[str, Any], *, tab: str, strict: bool = False) -> int | None:
     """How many entries Ozon says the list has.
 
     The page states it in its own header — the cart tab carries ``count`` — and
     that number is what tells a short read from a complete one: pages arrive
     four at a time and a walk that stops early looks exactly like a small cart.
     """
+    total = None
     for state in widgets_all(data, "header"):
         for node in walk(state):
-            if node.get("name") == tab and isinstance(node.get("count"), int):
-                return int(node["count"])
-    return None
+            if node.get("name") != tab or "count" not in node:
+                continue
+            count = node["count"]
+            if strict and (type(count) is not int or (total is not None and count != total)):
+                raise ValueError("Invalid or conflicting list totals")
+            if type(count) is int:
+                if not strict:
+                    return count
+                total = count
+    return total
 
 
 def declared_counter(data: dict[str, Any], widget_name: str) -> int | None:

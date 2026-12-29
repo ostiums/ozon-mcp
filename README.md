@@ -69,7 +69,7 @@ login — makes the others wait.
 | Tool | |
 |---|---|
 | `get_cart` | The whole cart: items, quantities, ticks, group headings, and the size Ozon declares |
-| `set_cart_quantity` | Set the quantity; 0 removes |
+| `set_cart_quantity` | Set the exact quantity. 0 removes the item. |
 | `select_cart_items` | Tick what makes up the order — `only` / `add` / `remove` / `all` / `none` |
 
 **Favorites and wishlists**
@@ -139,6 +139,17 @@ flags off; changing its options requires the broad write permission.
 ## What a caller needs to know
 
 Some of Ozon's behaviour does not follow from a tool's name.
+
+**Pass the total you want.** If the cart already holds one unit,
+`set_cart_quantity(sku, 1)` skips the write. The tool reads the cart again
+after each write. `ok=true` means the quantity matched at the time of the
+check. For `ok=false`, `detail` explains the refusal or reports the observed
+quantity. If `detail` says the outcome is unknown, check `get_cart` before
+retrying.
+
+An add can take effect late. While the outcome is unknown and the SKU is
+absent, the tool refuses retries for that SKU in the same local profile,
+even for zero. This can last indefinitely if the add never takes effect.
 
 **The cart ticks are the order.** `get_checkout` reports nothing orderable until
 something is ticked, and it orders exactly what is ticked — so "buy these two"

@@ -25,25 +25,19 @@ def _gates(
 
 
 @pytest.mark.parametrize(("cart_enabled", "writes"), [(True, False), (False, True)])
-@pytest.mark.parametrize("quantity", [0, 2])
 def test_cart_only_and_legacy_writes_allow_quantity_changes(
-    monkeypatch: pytest.MonkeyPatch, session: FakeSession, *, cart_enabled: bool, writes: bool, quantity: int
+    monkeypatch: pytest.MonkeyPatch, session: FakeSession, *, cart_enabled: bool, writes: bool
 ) -> None:
     _gates(monkeypatch, cart_enabled=cart_enabled, writes=writes)
-    session.pages["/cart"] = page(
-        cartSplit={
-            "cartItems": [
-                {
-                    "product": {"id": "123", "titleColumn": {"text": "Item"}},
-                    "controls": {"quantity": {"current": quantity}},
-                }
-            ]
-            if quantity
-            else []
-        }
-    )
-    assert cart.set_cart_quantity("123", quantity).ok is True
-    assert session.performed == [("v2/addToCart", [{"id": 123, "quantity": quantity}])]
+    item = {"product": {"id": "123"}, "controls": {"quantity": {"current": 2}}}
+
+    def current_cart() -> dict[str, Any]:
+        items = [item] if session.performed else []
+        return page(header={"tabs": [{"name": "Корзина", "count": len(items)}]}, cartSplit={"cartItems": items})
+
+    session.pages["/cart"] = current_cart
+    assert cart.set_cart_quantity("123", 2).ok is True
+    assert session.performed == [("v2/addToCart", [{"id": 123, "quantity": 2}])]
 
 
 @pytest.mark.parametrize(("cart_enabled", "writes"), [(True, False), (False, True)])

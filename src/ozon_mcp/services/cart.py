@@ -1,31 +1,25 @@
-"""Cart read + (gated) mutation services.
+"""Read the whole cart and use its line controls for existing products."""
 
-Two different mechanisms, both captured live:
-
-- quantity (and removal, at quantity 0) is an ``_action`` endpoint,
-  ``POST _action/v2/addToCart`` with ``[{"id": <int>, "quantity": N}]``;
-- the tick next to each item is a page command posted to the cart's own JSON
-  URL, ``{"name": "selectItems", "params": "{...}"}``.
-
-The ticks matter more than they look: they are what composes an order. Ozon
-builds the checkout from the selected items, so nothing can be ordered until
-something is ticked.
-"""
-
+from pathlib import Path
 from typing import Any, Final
+
+from playwright.sync_api import Error as PlaywrightError
 
 from ozon_mcp.dependencies import get_session
 from ozon_mcp.errors import CartDisabledError, OzonError
 from ozon_mcp.models.cart import Cart, CartItem
 from ozon_mcp.models.common import WriteResult
-from ozon_mcp.parsing.cart import parse_cart
+from ozon_mcp.parsing.cart import CartLine, parse_cart, valid_sku
 from ozon_mcp.parsing.common import declared_count, next_pages
+from ozon_mcp.session.shared_browser import cart_lock
 from ozon_mcp.settings import get_settings
 from ozon_mcp.utils.serde import dumps
 
 # The header states the cart's real size on this tab.
 _CART_TAB: Final = "Корзина"
 _MAX_CART_PAGES: Final = 30
+_TRANSPORT_ERRORS: Final = (OSError, RuntimeError, PlaywrightError)
+_READ_ERRORS: Final = (*_TRANSPORT_ERRORS, AttributeError, KeyError, TypeError, ValueError)
 
 # Modes Ozon itself sends from the checkboxes; SPECIFIED variants are idempotent
 # (they set a state, they do not toggle).
@@ -50,10 +44,14 @@ def get_cart() -> Cart:
     items or 4 depending on which paginator came first, and a caller choosing
     what to order had no way to tell.
     """
+    return _read_cart()
+
+
+def _read_cart(*, lines: dict[str, CartLine] | None = None) -> Cart:
     session = get_session()
     data = session.fetch("/cart")
-    cart = parse_cart(data)
-    cart.total_items = declared_count(data, tab=_CART_TAB)
+    cart = parse_cart(data, lines=lines)
+    cart.total_items = declared_count(data, tab=_CART_TAB, strict=lines is not None)
     seen = {item.id for item in cart.items}
     for _ in range(_MAX_CART_PAGES):
         if cart.total_items is not None and len(cart.items) >= cart.total_items:
@@ -61,7 +59,11 @@ def get_cart() -> Cart:
         fresh: list[CartItem] = []
         for following in next_pages(data):
             page_data = session.fetch(following, backend="entrypoint")
-            page = parse_cart(page_data)
+            if lines is not None:
+                total = declared_count(page_data, tab=_CART_TAB, strict=True)
+                if total is not None and total != cart.total_items:
+                    raise ValueError("Cart size changed during pagination")
+            page = parse_cart(page_data, lines=lines)
             fresh = [item for item in page.items if item.id and item.id not in seen]
             if fresh:
                 data = page_data
@@ -75,31 +77,85 @@ def get_cart() -> Cart:
     return cart
 
 
-def set_cart_quantity(sku: str, quantity: int) -> WriteResult:
-    """Set how many of a product are in the cart; 0 removes it.
+def _read_line(sku: str) -> CartLine | None:
+    lines: dict[str, CartLine] = {}
+    cart = _read_cart(lines=lines)
+    if cart.total_items != len(lines):
+        raise ValueError("Incomplete cart")
+    return lines.get(sku)
 
-    The result is read back from the cart instead of taken from Ozon's answer,
-    which reports nothing either way: adding an unknown SKU, asking for more
-    than exists and a change that worked all return the same fragment. The
-    ordinary mistakes are exactly the silent ones — a base apparel SKU with no
-    size chosen, a product out of stock — so the cart is what settles it.
+
+def _observed(sku: str, line: CartLine | None) -> str:
+    if line and line.current is None:
+        return f"SKU {sku} is present but its quantity is unknown."
+    return f"The cart holds {line.current if line else 0} of SKU {sku}."
+
+
+def set_cart_quantity(sku: str, quantity: int) -> WriteResult:
+    """Set the exact quantity. Zero removes the item.
+
+    Use addToCart only for absent SKUs because it can increment an existing quantity.
     """
     _require_cart()
-    get_session().action("v2/addToCart", [{"id": int(sku), "quantity": quantity}])
-    found = next((item for item in get_cart().items if item.id == str(sku)), None)
-    in_cart = found.quantity if found else 0
-    if in_cart == quantity:
+    if not valid_sku(sku) or type(quantity) is not int or not 0 <= quantity <= 999:
+        return WriteResult(ok=False, detail="Use a positive decimal SKU and a quantity from 0 to 999.")
+    try:
+        with cart_lock(get_settings().profile_dir) as base:
+            if base is None:
+                return WriteResult(ok=False, detail="Cart is busy. Retry when the other quantity change finishes.")
+            return _set_locked_quantity(sku, quantity, base.with_suffix(f".cart.{sku}.pending"))
+    except OSError:
+        return WriteResult(ok=False, detail="Could not access local cart retry state. Check the cart before retrying.")
+
+
+def _set_locked_quantity(sku: str, quantity: int, pending: Path) -> WriteResult:
+    try:
+        line = _read_line(sku)
+    except _READ_ERRORS as error:
+        code = f"[{error.code}] " if isinstance(error, OzonError) else ""
+        return WriteResult(ok=False, detail=f"{code}Could not read the complete cart. No change was sent.")
+    if line is not None:
+        pending.unlink(missing_ok=True)
+    elif pending.exists(follow_symlinks=False):
+        return WriteResult(ok=False, detail=f"{_observed(sku, line)} The previous add's outcome is unknown.")
+    if (line.current if line else 0) == quantity:
         return WriteResult()
-    if found is None:
-        return WriteResult(
-            ok=False,
-            detail=(
-                f"the cart holds no {sku} — Ozon accepted the call and changed nothing. "
-                "For apparel use the variant SKU from product_details(); otherwise the product "
-                "is out of stock or not orderable."
-            ),
-        )
-    return WriteResult(ok=False, detail=f"the cart holds {in_cart}, not the requested {quantity}")
+    command = line.command(quantity) if line else None
+    if line is None:
+        pending.touch(mode=0o600, exist_ok=False)
+    elif command is None:
+        return WriteResult(ok=False, detail=f"{_observed(sku, line)} No safe control for quantity {quantity}.")
+    try:
+        if line is None:
+            reply = get_session().action("v2/addToCart", [{"id": int(sku), "quantity": quantity}])
+        else:
+            reply = get_session().post_page("/cart", command)
+        status = reply.get("_httpStatus")
+    except _TRANSPORT_ERRORS:
+        status = 0
+    return _verify_quantity(sku, quantity, status=status, pending=pending if line is None else None)
+
+
+def _verify_quantity(sku: str, quantity: int, *, status: object, pending: Path | None) -> WriteResult:
+    try:
+        found = _read_line(sku)
+    except _READ_ERRORS:
+        return WriteResult(ok=False, detail=f"Outcome unknown for SKU {sku}. Check the cart before retrying.")
+    matched = (found.current if found else 0) == quantity
+    refused = type(status) is int and 400 <= status < 500 and status != 408
+    unresolved_add = pending is not None and found is None and not refused
+    if pending is not None and not unresolved_add:
+        try:
+            pending.unlink()
+        except OSError:
+            return WriteResult(ok=matched, detail=f"{_observed(sku, found)} Could not clear the local pending add.")
+    if matched:
+        return WriteResult()
+    detail = f"{_observed(sku, found)} Requested {quantity}."
+    completed = type(status) is int and 200 <= status < 300 and status != 202
+    if unresolved_add or not (completed or refused):
+        detail += " The final outcome is unknown. Check the cart before retrying."
+    return WriteResult(ok=False, detail=detail)
 
 
 def _send_selection(mode: str, skus: list[str] | None = None) -> None:

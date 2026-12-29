@@ -44,6 +44,7 @@ _STALL_SECONDS = 5.0
 _PROTOCOL = 1
 _MAX_REQUEST_BYTES = 128
 _MAX_RESPONSE_BYTES = 4096
+_RUNTIME_PARENT = Path("/tmp")  # ruff: ignore[hardcoded-temp-file] - common across client TMPDIR values
 
 
 @dataclass
@@ -106,13 +107,32 @@ def _pidfd(pid: int) -> int | None:
 
 
 def _runtime_dir(profile: Path) -> Path:
-    root = Path("/tmp") / f"ozon-mcp-{os.getuid()}"  # ruff: ignore[hardcoded-temp-file] - common across client TMPDIR values
+    root = _RUNTIME_PARENT / f"ozon-mcp-{os.getuid()}"
     root.mkdir(mode=0o700, exist_ok=True)
     info = root.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
         raise OzonError("Shared browser runtime directory must be private and owned by this user.")
     key = hashlib.sha256(os.fsencode(profile.resolve())).hexdigest()[:32]
     return root / key
+
+
+@contextmanager
+def cart_lock(profile: Path) -> Iterator[Path | None]:
+    """Keep the cart lock separate from the long-lived browser owner lock.
+
+    Yields:
+        The profile's runtime prefix while locked, or None if another writer holds it.
+
+    """
+    base = _runtime_dir(profile)
+    path = base.with_suffix(".cart.lock")
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield None
+        else:
+            yield base
 
 
 def _fingerprint(options: dict[str, Any]) -> str:
