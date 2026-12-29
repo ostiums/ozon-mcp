@@ -255,7 +255,7 @@ def declared_count(data: dict[str, Any], *, tab: str) -> int | None:
     """
     for state in widgets_all(data, "header"):
         for node in walk(state):
-            if node.get("name") == tab and isinstance(node.get("count"), int):
+            if node.get("name") == tab and type(node.get("count")) is int:
                 return int(node["count"])
     return None
 
