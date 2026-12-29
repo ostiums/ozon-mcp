@@ -101,9 +101,13 @@ def widgets_all(data: dict[str, Any], prefix: str, *, strict: bool = False) -> l
     the order Ozon happened to serve them in — so the same card answered with a
     price or with «Стало дешевле», at random.
     """
+    states = data.get("widgetStates") or {}
+    if strict:
+        # A malformed fallback must not invalidate an exact match.
+        states = {key: raw for key, raw in states.items() if key.split("-", 1)[0] == prefix} or states
     exact: list[Any] = []
     loose: list[Any] = []
-    for key, raw in (data.get("widgetStates") or {}).items():
+    for key, raw in states.items():
         name = key.split("-", 1)[0]
         bucket = exact if name == prefix else loose if key.startswith(prefix) else None
         if bucket is None:

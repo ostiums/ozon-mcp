@@ -166,6 +166,15 @@ def test_unreliable_cart_never_authorizes_a_write(
     assert not session.posted
 
 
+def test_unrelated_broken_banner_does_not_hide_an_exact_split(session: FakeSession, writes_on: None) -> None:
+    snapshot = _cart(_line())
+    snapshot["widgetStates"] = {"cartSplitBanner-2": "{", **snapshot["widgetStates"]}
+    session.pages["/cart"] = snapshot
+    assert cart.set_cart_quantity("123", 2).ok
+    assert not session.performed
+    assert not session.posted
+
+
 @pytest.mark.parametrize("split", ["{", "[]", "null", "{}", '{"cartItems":null}', '{"cartItems":{}}'])
 @pytest.mark.parametrize("target", [0, 1])
 def test_malformed_split_cannot_prove_absence(session: FakeSession, writes_on: None, split: str, target: int) -> None:
