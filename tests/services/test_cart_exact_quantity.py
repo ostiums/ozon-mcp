@@ -1,5 +1,3 @@
-"""Quantity retries through the real session worker, with an additive cart."""
-
 import asyncio
 import threading
 from pathlib import Path

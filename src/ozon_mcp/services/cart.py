@@ -93,7 +93,10 @@ def _observed(sku: str, line: CartLine | None) -> str:
 
 
 def set_cart_quantity(sku: str, quantity: int) -> WriteResult:
-    """Add only absent SKUs. Verify each mutation against a fresh, complete cart."""
+    """Set the exact quantity. Zero removes the item.
+
+    Use addToCart only for absent SKUs because it can increment an existing quantity.
+    """
     _require_cart()
     if not valid_sku(sku) or type(quantity) is not int or not 0 <= quantity <= 999:
         return WriteResult(ok=False, detail="Use a positive decimal SKU and a quantity from 0 to 999.")

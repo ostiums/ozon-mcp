@@ -26,8 +26,11 @@ quantity or absence, or state that the outcome is unknown. A timeout can
 precede a late commit. Coordinate clients sharing a local profile and mark
 an add pending before dispatch so a replacement worker cannot add again
 while the outcome is unresolved. A complete read that finds the line
-resolves the uncertainty. A completed request with a definitive readback
-also resolves it. Favor refusal over a speculative second add.
+clears the marker. If the line is absent, clear it only when the add
+returned HTTP 4xx other than 408 and a complete read confirmed absence.
+Even HTTP 200 can precede a late add. While the marker remains and the SKU
+is absent, refuse retries including zero. If the add never takes effect,
+the marker can remain indefinitely.
 
 This does not coordinate manual edits or independent browser profiles.
 Keep the public schema, dependencies, other mutations and transport unchanged.
